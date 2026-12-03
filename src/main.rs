@@ -50,7 +50,7 @@ fn simulate_thermal(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let m = meter.measure(frequency)?;
             let d = calculate(geometry,thickness,m.capacitance_f,m.tan_delta)?;
             writeln!(raw,"SIMULATION,{},{:.6},{:.6},{:.12e},{:.12e},{:.12e}",point.phase.label(),point.elapsed_min,point.temperature_c,frequency,m.capacitance_f,m.tan_delta)?;
-            writeln!(converted,"SIMULATION,{},{:.6},{:.6},{:.12e},{:.12e},{:.12e}",point.phase.label(),point.elapsed_min,point.temperature_c,frequency,d.epsilon_real,d.tan_delta,d.epsilon_loss)?;
+            writeln!(converted,"SIMULATION,{},{:.6},{:.6},{:.12e},{:.12e},{:.12e},{:.12e}",point.phase.label(),point.elapsed_min,point.temperature_c,frequency,d.epsilon_real,d.tan_delta,d.epsilon_loss)?;
         }
     }
     raw.flush()?; converted.flush()?;
