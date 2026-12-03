@@ -5,3 +5,5 @@
 *.lvm
 /mediciones/
 /prueba-termica-*/
+
+*.profile

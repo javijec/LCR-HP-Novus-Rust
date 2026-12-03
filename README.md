@@ -1,8 +1,17 @@
-# LCR a T — migración Rust v0.3
+# LCR Studio — migración Rust v0.4
 Prototipo offline; no es aún un reemplazo del sistema de laboratorio. GUI nativa con eframe/egui; núcleo offline sin dependencias externas.
 No se comunica con instrumentos ni escribe registros de horno.
 
-## Interfaz gráfica (v0.3)
+## Interfaz gráfica (v0.4)
+- Cuatro pestañas, tema claro/oscuro, panel compacto de adquisición y tarjetas de indicadores.
+- Gráficas multifrecuencia (hasta 12), filtros de calentamiento/meseta/enfriamiento, escalas lineales y log10, leyenda, zoom y cursor.
+- Perfiles locales .profile: guardado y carga de parámetros sin sobrescribir archivos existentes.
+- Resultados: abrir pares CSV de simulaciones v0.2+; buscar carpetas bajo una raíz configurable; tabla de barrido.
+- Exportación de CSV original/convertido, SVG vectorial de las series seleccionadas y LVM experimental (no verificado contra LabVIEW).
+- Los parámetros de instrumentos son referencias de sesión, diagnóstico solo sintáctico; no hay conexión ni persistencia de drivers.
+- La estética y el funcionamiento gráfico requieren prueba local; CI compila y prueba el núcleo.
+
+### Ejecutar
 ```powershell
 cargo run --release
 ```

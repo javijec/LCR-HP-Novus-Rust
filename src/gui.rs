@@ -1,13 +1,14 @@
 //! Native front panel. Simulation is the only enabled backend.
 use eframe::egui::{self,Color32,RichText};
+use lcr_rust::storage::{self,Series};
 use egui_plot::{Legend,Line,Plot,PlotPoints,Points};
 use lcr_rust::{acquisition::{self,Mode,Settings,Summary,Sweep,Reading},dielectric::Geometry,thermal::Phase};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,TryRecvError}},thread,time::Duration};
 
 pub fn launch()->eframe::Result<()> {
-    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1280.,850.]).with_min_inner_size([860.,560.]),..Default::default()};
-    eframe::run_native("LCR a T | HP 4284A + Novus",options,Box::new(|cc|{
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(Panel::default()))
+    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1440.,900.]).with_min_inner_size([900.,600.]),..Default::default()};
+    eframe::run_native("LCR Studio | HP 4284A + Novus",options,Box::new(|cc|{
+        theme(&cc.egui_ctx,true);Ok(Box::new(Panel::default()))
     }))
 }
 enum Event { Sweep(Sweep),Done(Result<Summary,String>) }
@@ -15,17 +16,25 @@ enum Event { Sweep(Sweep),Done(Result<Summary,String>) }
 enum Shape { Circle,Rectangle,Custom }
 #[derive(PartialEq,Eq,Clone,Copy)]
 enum Axis { Temperature,Frequency }
+#[derive(PartialEq,Eq,Clone,Copy)]
+enum Tab { Acquisition, Configuration, Instruments, Results }
 struct Panel {
     s:Settings,output:String,shape:Shape,diameter:f64,side_a:f64,side_b:f64,area:f64,
     real:bool,rx:Option<Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,
     data:Vec<Sweep>,freqs:Vec<f64>,total:usize,status:String,error:bool,
     freq_index:usize,sweep_index:usize,follow:bool,axis:Axis,dir:Option<PathBuf>,
+    tab:Tab,dark:bool,selected:Vec<bool>,heating:bool,hold:bool,cooling:bool,log_x:bool,log_y:bool,
+    profile_path:String,archive_root:String,archive_path:String,archives:Vec<PathBuf>,export_path:String,export_property:usize,
+    visa:String,serial:String,baud:u32,parity:String,slave:u8,notice:String,notice_error:bool,archived:bool,
 }
 impl Default for Panel {
     fn default()->Self {
         Self{s:Settings::default(),output:"mediciones".into(),shape:Shape::Circle,diameter:10.,side_a:10.,side_b:10.,area:100.,
         real:false,rx:None,cancel:None,data:vec![],freqs:vec![],total:0,status:"Listo para simular".into(),error:false,
-        freq_index:0,sweep_index:0,follow:true,axis:Axis::Temperature,dir:None}
+        freq_index:0,sweep_index:0,follow:true,axis:Axis::Temperature,dir:None,
+        tab:Tab::Acquisition,dark:true,selected:vec![],heating:true,hold:true,cooling:true,log_x:true,log_y:false,
+        profile_path:"ensayo.profile".into(),archive_root:"mediciones".into(),archive_path:String::new(),archives:vec![],export_path:"resultado.svg".into(),export_property:0,
+        visa:"GPIB0::17::INSTR".into(),serial:"COM3".into(),baud:19200,parity:"Sin paridad".into(),slave:1,notice:String::new(),notice_error:false,archived:false}
     }
 }
 impl Drop for Panel {
@@ -56,7 +65,7 @@ impl Panel {
         });
         if let Err(e)=worker{self.error=true;self.status=e.to_string();return;}
         self.total=plan.points.len();self.freqs=plan.frequencies;
-        self.freq_index=self.freqs.iter().position(|f|(*f-10000.).abs()<0.01).unwrap_or(0);
+        self.select_defaults();self.archived=false;self.tab=Tab::Acquisition;
         self.data.clear();self.sweep_index=0;self.follow=true;self.dir=None;
         self.axis=if self.s.mode==Mode::Thermal{Axis::Temperature}else{Axis::Frequency};
         self.rx=Some(rx);self.cancel=Some(cancel);self.status="Simulando…".into();self.error=false;
@@ -81,13 +90,15 @@ impl Panel {
     }
     fn controls(&mut self,ui:&mut egui::Ui,ctx:&egui::Context) {
         let running=self.running();
-        ui.heading("Configuración");
+        ui.heading("Parámetros del ensayo");
+        ui.label("Los cambios se aplican al próximo ensayo.");
+        ui.add_space(8.);
         ui.add_enabled_ui(!running,|ui|{
             ui.horizontal(|ui|{ui.selectable_value(&mut self.real,false,"Simulación");ui.selectable_value(&mut self.real,true,"Real");});
             if self.real{ui.colored_label(Color32::LIGHT_YELLOW,"Modo real bloqueado: faltan drivers validados.");}
-            ui.separator();ui.strong("Ensayo");
+            section(ui,"01  /  ENSAYO");
             ui.horizontal(|ui|{ui.selectable_value(&mut self.s.mode,Mode::Thermal,"Ciclo térmico");ui.selectable_value(&mut self.s.mode,Mode::Frequency,"Frecuencia");});
-            ui.separator();ui.strong("Temperatura");
+            section(ui,"02  /  TEMPERATURA");
             number(ui,if self.s.mode==Mode::Thermal{"Inicial (°C)"}else{"Fija (°C)"},&mut self.s.profile.minimum_c,1.);
             if self.s.mode==Mode::Thermal {
                 number(ui,"Máxima (°C)",&mut self.s.profile.maximum_c,1.);
@@ -96,13 +107,13 @@ impl Panel {
                 number(ui,"Bajada (°C/min)",&mut self.s.profile.cooling_c_min,0.1);
                 number(ui,"Meseta (min)",&mut self.s.profile.hold_min,1.);
             }
-            ui.separator();ui.strong("LCR / Cp-D");
+            section(ui,"03  /  LCR · Cp-D");
             number(ui,"Desde (Hz)",&mut self.s.f_min,10.);
             number(ui,"Hasta (Hz)",&mut self.s.f_max,1000.);
             ui.horizontal(|ui|{ui.label("Intervalos/década");ui.add(egui::DragValue::new(&mut self.s.per_decade).range(1..=100));});
             number(ui,"Tensión (V)",&mut self.s.voltage,0.05);
             ui.small("Tensión: metadato del ensayo simulado.");
-            ui.separator();ui.strong("Muestra");
+            section(ui,"04  /  MUESTRA");
             egui::ComboBox::from_id_salt("geometry").selected_text(match self.shape{Shape::Circle=>"Circular",Shape::Rectangle=>"Rectangular",Shape::Custom=>"Área personalizada"}).show_ui(ui,|ui|{
                 ui.selectable_value(&mut self.shape,Shape::Circle,"Circular");
                 ui.selectable_value(&mut self.shape,Shape::Rectangle,"Rectangular");
@@ -114,7 +125,7 @@ impl Panel {
                 Shape::Custom=>number(ui,"Área (mm²)",&mut self.area,0.1),
             }
             number(ui,"Espesor (mm)",&mut self.s.thickness,0.01);
-            ui.separator();ui.strong("Guardado automático");
+            section(ui,"05  /  ARCHIVOS Y SIMULACIÓN");
             ui.label("Carpeta base");ui.text_edit_singleline(&mut self.output);
             ui.horizontal(|ui|{ui.label("Demora por barrido (ms)");ui.add(egui::DragValue::new(&mut self.s.delay_ms).range(0..=5000));});
             ui.small("Carpeta nueva por ensayo; tiempo virtual.");
@@ -129,72 +140,360 @@ impl Panel {
             Err(e)=>{ui.colored_label(Color32::LIGHT_RED,e);}}
         }
     }
-    fn dashboard(&mut self,ui:&mut egui::Ui){
-        let last=self.data.last();
-        ui.horizontal_wrapped(|ui|{
-            metric(ui,"Temperatura",last.map(|s|format!("{:.2} °C",s.point.temperature_c)));
-            metric(ui,"Setpoint virtual",last.map(|s|format!("{:.2} °C",s.setpoint)));
-            metric(ui,"Potencia sintética",last.map(|s|format!("{:.0} %",s.power)));
-            metric(ui,"Tiempo virtual",last.map(|s|format!("{:.2} min",s.point.elapsed_min)));
-            metric(ui,"Etapa",last.map(|s|phase_name(s.point.phase).to_owned()));
-        });
-        let progress=if self.total==0{0.}else{self.data.len() as f32/self.total as f32};
-        ui.add(egui::ProgressBar::new(progress).text(format!("{} / {} barridos",self.data.len(),self.total)));
-        if self.error{ui.colored_label(Color32::LIGHT_RED,&self.status);}else{ui.label(&self.status);}
-        if let Some(dir)=&self.dir{ui.label(format!("Archivos: {}",dir.display()));}
-        ui.separator();
-        ui.horizontal_wrapped(|ui|{
-            ui.strong("Gráficas");
-            ui.selectable_value(&mut self.axis,Axis::Temperature,"vs. temperatura");
-            ui.selectable_value(&mut self.axis,Axis::Frequency,"vs. frecuencia");
-        });
-        if self.axis==Axis::Temperature&&!self.freqs.is_empty(){
-            egui::ComboBox::from_id_salt("plot-frequency").selected_text(format!("{:.4} Hz",self.freqs[self.freq_index])).show_ui(ui,|ui|{
-                for(i,f)in self.freqs.iter().enumerate(){ui.selectable_value(&mut self.freq_index,i,format!("{f:.4} Hz"));}
-            });
+    fn select_defaults(&mut self){
+        self.selected=vec![false;self.freqs.len()];
+        for target in [1000.,10000.,100000.]{
+            if let Some((i,_))=self.freqs.iter().enumerate().min_by(|(_,a),(_,b)|((**a/target).log10().abs()).total_cmp(&((**b/target).log10().abs()))){self.selected[i]=true;}
         }
-        if self.axis==Axis::Frequency&&!self.data.is_empty(){
-            ui.checkbox(&mut self.follow,"Último barrido");
-            if self.follow{self.sweep_index=self.data.len()-1;}else{ui.add(egui::Slider::new(&mut self.sweep_index,0..=self.data.len()-1).text("Barrido"));}
-            let s=&self.data[self.sweep_index];ui.label(format!("{:.2} °C · {}",s.point.temperature_c,phase_name(s.point.phase)));
-        }
-        self.plot(ui,"epsilon_real","Permitividad ε′",|r|r.epsilon_real);
-        self.plot(ui,"loss_tangent","Tangente de pérdidas · tan δ",|r|r.tan_delta);
-        self.plot(ui,"epsilon_loss","Permitividad ε″",|r|r.epsilon_loss);
-        ui.strong("Perfil térmico virtual");
-        let temp:PlotPoints=self.data.iter().map(|s|[s.point.elapsed_min,s.point.temperature_c]).collect();
-        Plot::new("thermal_history").height(150.).x_axis_label("Tiempo virtual (min)").y_axis_label("Temperatura (°C)").show(ui,|p|p.line(Line::new(temp).name("Temperatura")));
+        self.freq_index=self.selected.iter().position(|x|*x).unwrap_or(0);
     }
-    fn plot(&self,ui:&mut egui::Ui,id:&str,label:&str,property:impl Fn(&Reading)->f64){
-        ui.strong(label);
-        let x_label=if self.axis==Axis::Temperature{"Temperatura (°C)"}else{"log10(f / Hz)"};
-        Plot::new(id).height(190.).x_axis_label(x_label).legend(Legend::default()).show(ui,|p|{
-            if self.axis==Axis::Temperature{
-                for(phase,color)in[(Phase::Heating,Color32::LIGHT_RED),(Phase::Hold,Color32::LIGHT_YELLOW),(Phase::Cooling,Color32::LIGHT_BLUE)]{
-                    let points:Vec<[f64;2]>=self.data.iter().filter(|s|s.point.phase==phase).filter_map(|s|s.readings.get(self.freq_index).map(|r|[s.point.temperature_c,property(r)])).collect();
-                    if !points.is_empty(){p.points(Points::new(points.clone()).name(phase_name(phase)).color(color).radius(2.));
-                        if points.len()>1{p.line(Line::new(points).name(phase_name(phase)).color(color));}}
+    fn tell(&mut self,result:Result<(),String>,ok:&str){match result{Ok(())=>{self.notice=ok.into();self.notice_error=false;},Err(e)=>{self.notice=e;self.notice_error=true;}}}
+    fn notice(&self,ui:&mut egui::Ui){if !self.notice.is_empty(){if self.notice_error{ui.colored_label(ui.visuals().error_fg_color,&self.notice);}else{ui.label(&self.notice);}}}
+    fn apply_profile(&mut self,s:Settings){
+        match s.geometry{Geometry::Circular{diameter_mm}=>{self.shape=Shape::Circle;self.diameter=diameter_mm;},
+        Geometry::Rectangular{side1_mm,side2_mm}=>{self.shape=Shape::Rectangle;self.side_a=side1_mm;self.side_b=side2_mm;},
+        Geometry::Other{area_mm2}=>{self.shape=Shape::Custom;self.area=area_mm2;}}
+        self.output=s.output.to_string_lossy().into_owned();self.s=s;
+    }
+    fn profiles(&mut self,ui:&mut egui::Ui){
+        card(ui,|ui|{
+            ui.heading("Perfiles de ensayo");
+            ui.label("Guarda y recupera todos los parámetros de adquisición.");
+            ui.add_space(8.);
+            ui.label("Archivo de perfil");
+            ui.text_edit_singleline(&mut self.profile_path);
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Guardar nuevo").clicked(){let r=storage::save_profile(std::path::Path::new(self.profile_path.trim()),&self.settings());self.tell(r,"Perfil guardado.");}
+                if ui.add_enabled(!self.running(),egui::Button::new("Cargar perfil")).clicked(){
+                    match storage::load_profile(std::path::Path::new(self.profile_path.trim())){Ok(s)=>{self.apply_profile(s);self.tell(Ok(()),"Perfil cargado.");},Err(e)=>self.tell(Err(e),"")}
                 }
-            }else if let Some(s)=self.data.get(self.sweep_index){
-                let points:Vec<[f64;2]>=s.readings.iter().map(|r|[r.frequency.log10(),property(r)]).collect();
-                p.points(Points::new(points.clone()).name("Simulación").radius(2.));
-                if points.len()>1{p.line(Line::new(points).name("Simulación"));}
+                if ui.add_enabled(!self.running(),egui::Button::new("Restaurar valores")).clicked(){self.apply_profile(Settings::default());self.tell(Ok(()),"Valores restaurados.");}
+            });
+            ui.small("No se sobrescriben perfiles existentes. Elegí un nombre distinto para una revisión.");
+            self.notice(ui);
+        });
+        ui.add_space(10.);
+        card(ui,|ui|{
+            ui.heading("Plan de adquisición");
+            match self.settings().plan(){
+                Ok(p)=>{
+                    let duration=p.points.last().map(|p|p.elapsed_min).unwrap_or(0.);
+                    ui.label(format!("{} barridos · {} frecuencias · {} registros",p.points.len(),p.frequencies.len(),p.points.len()*p.frequencies.len()));
+                    ui.label(format!("Duración virtual: {duration:.1} min"));
+                    let points:PlotPoints=p.points.iter().map(|p|[p.elapsed_min,p.temperature_c]).collect();
+                    Plot::new("preview-profile").height(210.).x_axis_label("Tiempo (min)").y_axis_label("Temperatura (°C)").show(ui,|p|{p.line(Line::new(points).name("Consigna"));});
+                }
+                Err(e)=>{ui.colored_label(ui.visuals().error_fg_color,e);}
             }
         });
     }
+    fn instrument_page(&mut self,ui:&mut egui::Ui){
+        ui.heading("Instrumentos");
+        ui.label("Configuración de referencia y diagnóstico local. No se abre ninguna conexión física.");
+        ui.add_space(12.);
+        ui.columns(2,|cols|{
+            card(&mut cols[0],|ui|{
+                ui.horizontal(|ui|{ui.heading("HP 4284A");ui.label(RichText::new("OFFLINE").color(ui.visuals().warn_fg_color));});
+                ui.label("Medidor LCR · GPIB / VISA");
+                ui.add_space(12.);
+                ui.add_enabled_ui(!self.running(),|ui|{ui.label("Recurso VISA");ui.text_edit_singleline(&mut self.visa);});
+                ui.label("Modo previsto: Cp-D");
+                ui.label("Driver de comunicación: pendiente");
+                if ui.button("Validar formato local").clicked(){
+                    let valid=self.visa.starts_with("GPIB")&&self.visa.ends_with("::INSTR")&&self.visa.split("::").nth(1).and_then(|s|s.parse::<u8>().ok()).is_some_and(|v|v<=30);
+                    self.tell(if valid{Ok(())}else{Err("Recurso GPIB inválido".into())},"Formato local válido; no se ha probado el instrumento.");
+                }
+            });
+            card(&mut cols[1],|ui|{
+                ui.horizontal(|ui|{ui.heading("Novus");ui.label(RichText::new("OFFLINE").color(ui.visuals().warn_fg_color));});
+                ui.label("Controlador térmico · Modbus RTU");
+                ui.add_space(12.);
+                ui.add_enabled_ui(!self.running(),|ui|{
+                    ui.label("Puerto serie");ui.text_edit_singleline(&mut self.serial);
+                    ui.horizontal(|ui|{ui.label("Baud rate");egui::ComboBox::from_id_salt("baud").selected_text(self.baud.to_string()).show_ui(ui,|ui|{for b in [9600,19200,38400]{ui.selectable_value(&mut self.baud,b,b.to_string());}});});
+                    ui.horizontal(|ui|{ui.label("Paridad");egui::ComboBox::from_id_salt("parity").selected_text(&self.parity).show_ui(ui,|ui|{for p in ["Sin paridad","Par","Impar"]{ui.selectable_value(&mut self.parity,p.to_owned(),p);}});});
+                    ui.horizontal(|ui|{ui.label("Dirección candidata");ui.add(egui::DragValue::new(&mut self.slave).range(1..=247));});
+                });
+                ui.label(RichText::new("Modelo y mapa de registros pendientes de validar.").color(ui.visuals().warn_fg_color));
+                if ui.button("Validar formato local").clicked(){
+                    let valid=!self.serial.trim().is_empty()&&self.slave>=1&&self.slave<=247;
+                    self.tell(if valid{Ok(())}else{Err("Puerto o dirección inválidos".into())},"Parámetros locales válidos; comunicación no probada.");
+                }
+            });
+        });
+        ui.add_space(12.);
+        card(ui,|ui|{
+            ui.heading("Diagnóstico del sistema");
+            ui.label("Motor de adquisición: disponible · simulación únicamente");
+            ui.label("HP: sin sesión VISA · Novus: puerto cerrado · no se emiten escrituras");
+            ui.label("Los ajustes de esta página son de referencia durante la sesión; no habilitan ni persisten drivers.");
+            self.notice(ui);
+        });
+    }
+    fn results_page(&mut self,ui:&mut egui::Ui){
+        ui.heading("Resultados");
+        ui.label("Abrí ensayos simulados guardados sin iniciar una adquisición nueva.");
+        ui.add_space(10.);
+        card(ui,|ui|{
+            ui.horizontal(|ui|{ui.label("Carpeta base");ui.text_edit_singleline(&mut self.archive_root);if ui.button("Actualizar").clicked(){
+                match storage::archives(std::path::Path::new(self.archive_root.trim())){Ok(d)=>{self.archives=d;self.tell(Ok(()),"Lista actualizada.");},Err(e)=>{self.archives.clear();self.tell(Err(e),"");}}
+            }});
+            egui::ScrollArea::vertical().id_salt("archive-list").max_height(120.).show(ui,|ui|{
+                for path in &self.archives{
+                    let display=path.to_string_lossy();
+                    if ui.selectable_label(self.archive_path==display.as_ref(),path.file_name().unwrap_or_default().to_string_lossy()).clicked(){self.archive_path=display.into_owned();}
+                }
+            });
+            ui.label("Carpeta del ensayo (también se puede pegar la ruta)");
+            ui.horizontal(|ui|{
+                ui.text_edit_singleline(&mut self.archive_path);
+                if ui.add_enabled(!self.running(),egui::Button::new("Abrir ensayo")).clicked(){
+                    let dir=PathBuf::from(self.archive_path.trim());
+                    match storage::load_archive(&dir){
+                        Ok(a)=>{self.data=a.sweeps;self.freqs=a.frequencies;self.select_defaults();self.total=self.data.len();self.sweep_index=self.data.len()-1;self.follow=true;self.axis=if self.total==1{Axis::Frequency}else{Axis::Temperature};self.dir=Some(dir);self.archived=true;self.status=format!("Archivo · {}",a.status.lines().next().unwrap_or("SIN ESTADO"));self.error=false;self.tell(Ok(()),"Ensayo abierto. Podés explorar sus gráficas en Adquisición.");},
+                        Err(e)=>self.tell(Err(e),""),
+                    }
+                }
+            });
+        });
+        ui.add_space(10.);
+        card(ui,|ui|{
+            ui.heading("Exportar");
+            ui.label("CSV original o convertido, LVM experimental y gráfica vectorial SVG.");
+            ui.label("Ruta de destino (se crea un archivo nuevo)");
+            ui.text_edit_singleline(&mut self.export_path);
+            let path=PathBuf::from(self.export_path.trim());
+            let available=!self.running()&&!self.data.is_empty();
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(available&&self.dir.is_some(),egui::Button::new("CSV original")).clicked(){
+                    if let Some(dir)=&self.dir{let r=storage::export_csv(&dir.join("original.csv"),&path.with_extension("csv"));self.tell(r,"CSV exportado.");}
+                }
+                if ui.add_enabled(available&&self.dir.is_some(),egui::Button::new("CSV convertido")).clicked(){
+                    if let Some(dir)=&self.dir{let r=storage::export_csv(&dir.join("convertido.csv"),&path.with_extension("csv"));self.tell(r,"CSV exportado.");}
+                }
+                if ui.add_enabled(available,egui::Button::new("LVM experimental")).clicked(){let r=storage::export_lvm(&path.with_extension("lvm"),&self.data);self.tell(r,"LVM experimental exportado; verificar compatibilidad en LabVIEW.");}
+            });
+            ui.horizontal_wrapped(|ui|{
+                ui.label("Gráfica SVG");
+                egui::ComboBox::from_id_salt("export-property").selected_text(property_name(self.export_property)).show_ui(ui,|ui|{for i in 0..3{ui.selectable_value(&mut self.export_property,i,property_name(i));}});
+                if ui.add_enabled(available,egui::Button::new("Exportar SVG")).clicked(){
+                    let series=self.series(self.export_property);
+                    let r=storage::export_svg(&path.with_extension("svg"),property_name(self.export_property),self.x_label(),self.y_label(self.export_property).as_str(),&series);
+                    self.tell(r,"SVG guardado con las series y escalas seleccionadas.");
+                }
+            });
+            ui.small("SVG reproduce los datos y escalas seleccionados, no el zoom de pantalla. Los archivos de destino no se sobrescriben.");
+            self.notice(ui);
+        });
+        ui.add_space(10.);
+        if let Some(dir)=&self.dir{ui.label(format!("Ensayo cargado: {}",dir.display()));}
+        if let Some(s)=self.data.get(self.sweep_index){
+            ui.heading(format!("Barrido seleccionado · {:.2} °C",s.point.temperature_c));
+            egui::ScrollArea::vertical().id_salt("data-table").max_height(260.).show(ui,|ui|{
+                egui::Grid::new("readings").striped(true).num_columns(5).show(ui,|ui|{
+                    for h in ["f (Hz)","Cp (F)","ε′","tan δ","ε″"]{ui.strong(h);}ui.end_row();
+                    for r in &s.readings{for v in [r.frequency,r.cp,r.epsilon_real,r.tan_delta,r.epsilon_loss]{ui.monospace(format!("{v:.6e}"));}ui.end_row();}
+                });
+            });
+        }
+    }
+    fn overview(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        let running=self.running();
+        card(ui,|ui|{
+            ui.heading("Ensayo");
+            ui.label(if self.archived{"Archivo de simulación abierto"}else if self.s.mode==Mode::Thermal{"Ciclo térmico"}else{"Barrido de frecuencias"});
+            ui.add_space(6.);
+            if !self.archived{
+                if self.s.mode==Mode::Thermal{
+                    ui.label(format!("{:.1} → {:.1} °C",self.s.profile.minimum_c,self.s.profile.maximum_c));
+                    ui.label(format!("Subida {:.2} · bajada {:.2} °C/min",self.s.profile.heating_c_min,self.s.profile.cooling_c_min));
+                }
+                ui.label(format!("{} — {}",frequency_label(self.s.f_min),frequency_label(self.s.f_max)));
+                ui.label(format!("Tensión de referencia: {:.2} V",self.s.voltage));
+            }
+            ui.add_space(8.);
+            if ui.add_enabled(!running&&!self.real,egui::Button::new(RichText::new("▶  Iniciar ensayo").strong()).fill(Color32::from_rgb(24,107,86)).min_size(egui::vec2(ui.available_width(),36.))).clicked(){self.start(ctx);}
+            if ui.add_enabled(running,egui::Button::new(RichText::new("■  Detener").strong()).min_size(egui::vec2(ui.available_width(),34.))).clicked(){self.stop();}
+            if ui.add_enabled(!running,egui::Button::new("Editar configuración")).clicked(){self.tab=Tab::Configuration;}
+            if self.real{ui.colored_label(ui.visuals().warn_fg_color,"Modo real bloqueado.");}
+        });
+        ui.add_space(10.);
+        card(ui,|ui|{
+            ui.heading("Adquisición");
+            ui.label(if running{"En curso"}else if self.archived{"Lectura de archivo"}else{"Motor disponible"});
+            let n=self.data.len();let ratio=if self.total==0{0.}else{n as f32/self.total as f32};
+            ui.add(egui::ProgressBar::new(ratio).text(format!("{n} / {} barridos",self.total)));
+            if self.error{ui.colored_label(ui.visuals().error_fg_color,&self.status);}else{ui.label(&self.status);}
+            ui.small("Guardado por barrido completo.");
+            if let Some(dir)=&self.dir{ui.small(dir.display().to_string());}
+        });
+        ui.add_space(10.);
+        card(ui,|ui|{
+            ui.heading("Instrumentos");
+            ui.label("HP 4284A · VISA offline");
+            ui.label("Novus · Modbus offline");
+            ui.small("Sin control físico ni señales reales.");
+        });
+    }
+    fn chart_controls(&mut self,ui:&mut egui::Ui){
+        card(ui,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.strong("Análisis");
+                ui.selectable_value(&mut self.axis,Axis::Temperature,"Temperatura");
+                ui.selectable_value(&mut self.axis,Axis::Frequency,"Frecuencia");
+                if self.axis==Axis::Frequency{ui.checkbox(&mut self.log_x,"X log₁₀");}
+                ui.checkbox(&mut self.log_y,"Y log₁₀");
+            });
+            if self.axis==Axis::Temperature&&!self.freqs.is_empty(){
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("Frecuencias:");
+                    if ui.button("Selección típica").clicked(){self.select_defaults();}
+                    if ui.button("Ninguna").clicked(){self.selected.fill(false);}
+                    ui.label(format!("{} seleccionadas · máximo 12",self.selected.iter().filter(|v|**v).count()));
+                });
+                egui::ScrollArea::vertical().id_salt("freq-picker").max_height(75.).show(ui,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        let mut count=self.selected.iter().filter(|v|**v).count();
+                        for(i,f)in self.freqs.iter().enumerate(){
+                            let old=self.selected[i];
+                            if ui.add_enabled(old||count<12,egui::Checkbox::new(&mut self.selected[i],frequency_label(*f))).changed(){if self.selected[i]{count+=1;}else{count-=1;}}
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui|{ui.checkbox(&mut self.heating,"Calentamiento");ui.checkbox(&mut self.hold,"Meseta");ui.checkbox(&mut self.cooling,"Enfriamiento");});
+            }
+            if self.axis==Axis::Frequency&&!self.data.is_empty(){
+                ui.horizontal_wrapped(|ui|{
+                    ui.checkbox(&mut self.follow,"Último barrido");
+                    if self.follow{self.sweep_index=self.data.len()-1;}else{ui.add(egui::Slider::new(&mut self.sweep_index,0..=self.data.len()-1).text("Barrido"));}
+                    let s=&self.data[self.sweep_index];ui.label(format!("{:.2} °C · {}",s.point.temperature_c,phase_name(s.point.phase)));
+                });
+            }
+            ui.small("Zoom con rueda · arrastrar para desplazar · doble clic para restaurar · cursor para coordenadas.");
+        });
+    }
+    fn x_label(&self)->&'static str{if self.axis==Axis::Temperature{"Temperatura (°C)"}else if self.log_x{"log₁₀(f / Hz)"}else{"Frecuencia (Hz)"}}
+    fn y_label(&self,i:usize)->String{if self.log_y{format!("log₁₀({})",property_name(i))}else{property_name(i).into()}}
+    fn series(&self,index:usize)->Vec<Series>{
+        let mut result=vec![];
+        let y=|r:&Reading|{let v=match index{0=>r.epsilon_real,1=>r.tan_delta,_=>r.epsilon_loss};if self.log_y{if v>0.{Some(v.log10())}else{None}}else if v.is_finite(){Some(v)}else{None}};
+        if self.axis==Axis::Temperature{
+            for (i,&f) in self.freqs.iter().enumerate(){
+                if !self.selected.get(i).copied().unwrap_or(false){continue;}
+                for (phase,enabled) in [(Phase::Heating,self.heating),(Phase::Hold,self.hold),(Phase::Cooling,self.cooling)]{
+                    if !enabled{continue;}
+                    let points:Vec<_>=self.data.iter().filter(|s|s.point.phase==phase).filter_map(|s|s.readings.get(i).and_then(|r|y(r).map(|v|[s.point.temperature_c,v]))).collect();
+                    if !points.is_empty(){result.push(Series{label:format!("{} · {}",frequency_label(f),phase_name(phase)),color:PALETTE[i%PALETTE.len()],points});}
+                }
+            }
+        }else if let Some(s)=self.data.get(self.sweep_index){
+            let points=s.readings.iter().filter_map(|r|y(r).map(|v|[if self.log_x{r.frequency.log10()}else{r.frequency},v])).collect::<Vec<_>>();
+            if !points.is_empty(){result.push(Series{label:format!("{:.2} °C",s.point.temperature_c),color:PALETTE[0],points});}
+        }
+        result
+    }
+    fn dashboard(&mut self,ui:&mut egui::Ui){
+        let last=self.data.last();
+        ui.columns(4,|cols|{
+            metric(&mut cols[0],"TEMPERATURA",last.map(|s|format!("{:.2} °C",s.point.temperature_c)));
+            metric(&mut cols[1],"SETPOINT VIRTUAL",last.map(|s|format!("{:.2} °C",s.setpoint)));
+            metric(&mut cols[2],"POTENCIA SINTÉTICA",last.map(|s|format!("{:.0} %",s.power)));
+            metric(&mut cols[3],"TIEMPO VIRTUAL",last.map(|s|format!("{:.1} min",s.point.elapsed_min)));
+        });
+        ui.add_space(10.);
+        self.chart_controls(ui);ui.add_space(10.);
+        self.plot(ui,0,"epsilon-real",235.);
+        ui.add_space(10.);
+        if ui.available_width()>700.{
+            ui.columns(2,|cols|{self.plot(&mut cols[0],1,"loss-tangent",200.);self.plot(&mut cols[1],2,"epsilon-loss",200.);});
+        }else{self.plot(ui,1,"loss-tangent",200.);self.plot(ui,2,"epsilon-loss",200.);}
+        ui.add_space(10.);
+        card(ui,|ui|{
+            ui.strong("Perfil térmico");
+            let temp:PlotPoints=self.data.iter().map(|s|[s.point.elapsed_min,s.point.temperature_c]).collect();
+            Plot::new("thermal-history").height(155.).x_axis_label("Tiempo virtual (min)").y_axis_label("Temperatura (°C)").show(ui,|p|{p.line(Line::new(temp).name("Temperatura").color(Color32::from_rgb(36,160,190)));});
+        });
+    }
+    fn plot(&self,ui:&mut egui::Ui,index:usize,id:&str,height:f32){
+        card(ui,|ui|{
+            ui.horizontal(|ui|{ui.strong(property_name(index));if self.log_y{ui.small("Escala logarítmica");}});
+            let series=self.series(index);
+            if series.is_empty(){ui.small("Sin datos para la selección actual.");}
+            let plot_id=format!("{id}-{}-{}-{}",self.axis==Axis::Temperature,self.log_x,self.log_y);
+            Plot::new(plot_id).height(height).x_axis_label(self.x_label()).y_axis_label(self.y_label(index)).legend(Legend::default()).show(ui,|p|{
+                for s in series{
+                    let [r,g,b]=s.color;let color=Color32::from_rgb(r,g,b);
+                    if s.points.len()==1{p.points(Points::new(s.points).name(s.label).color(color).radius(3.));}
+                    else{p.line(Line::new(s.points).name(s.label).color(color).width(1.8));}
+                }
+            });
+        });
+    }
 }
-impl eframe::App for Panel {
+impl eframe::App for Panel{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
         self.poll();if self.running(){ctx.request_repaint_after(Duration::from_millis(33));}
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
-            ui.horizontal_wrapped(|ui|{ui.heading("LCR a T");ui.label("HP 4284A · Novus");ui.colored_label(Color32::LIGHT_YELLOW,"SIMULACIÓN OFFLINE — sin conexión a instrumentos");});
+            ui.add_space(5.);
+            ui.horizontal_wrapped(|ui|{
+                ui.label(RichText::new("LCR Studio").size(24.).strong());
+                ui.label("HP 4284A  /  Novus");
+                ui.colored_label(ui.visuals().warn_fg_color,"● SIMULACIÓN OFFLINE");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.button(if self.dark{"Tema claro"}else{"Tema oscuro"}).clicked(){self.dark=!self.dark;theme(ctx,self.dark);}
+                    ui.small("v0.4");
+                });
+            });
+            ui.add_space(5.);
+            ui.horizontal(|ui|{
+                for(tab,label)in[(Tab::Acquisition,"01  Adquisición"),(Tab::Configuration,"02  Configuración"),(Tab::Instruments,"03  Instrumentos"),(Tab::Results,"04  Resultados")]{
+                    if ui.selectable_label(self.tab==tab,RichText::new(label).size(15.)).clicked(){self.tab=tab;self.notice.clear();}
+                }
+            });
+            ui.add_space(5.);
         });
-        egui::SidePanel::left("configuration").resizable(true).default_width(310.).width_range(270.0..=420.0).show(ctx,|ui|{
-            egui::ScrollArea::vertical().show(ui,|ui|self.controls(ui,ctx));
+        egui::TopBottomPanel::bottom("statusbar").show(ctx,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.label(if self.running(){"● Motor en ejecución"}else{"● Motor disponible"});
+                ui.separator();ui.label(if self.archived{"Archivo de simulación"}else{"Datos sintéticos"});
+                ui.separator();ui.label("VISA: desconectado");ui.separator();ui.label("Modbus: desconectado");
+            });
         });
-        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|self.dashboard(ui));});
+        if self.tab==Tab::Acquisition{
+            egui::SidePanel::left("overview").resizable(true).default_width(270.).width_range(240.0..=380.0).show(ctx,|ui|{
+                egui::ScrollArea::vertical().show(ui,|ui|self.overview(ui,ctx));
+            });
+        }
+        egui::CentralPanel::default().show(ctx,|ui|{
+            egui::ScrollArea::vertical().id_salt(match self.tab{Tab::Acquisition=>"acq-scroll",Tab::Configuration=>"config-scroll",Tab::Instruments=>"instruments-scroll",Tab::Results=>"results-scroll"}).show(ui,|ui|{
+                match self.tab{
+                    Tab::Acquisition=>self.dashboard(ui),
+                    Tab::Configuration=>{ui.columns(2,|cols|{card(&mut cols[0],|ui|self.controls(ui,ctx));self.profiles(&mut cols[1]);});}
+                    Tab::Instruments=>self.instrument_page(ui),
+                    Tab::Results=>self.results_page(ui),
+                }
+            });
+        });
     }
 }
+const PALETTE:[[u8;3];12]=[[0,154,192],[213,130,46],[145,103,208],[36,163,116],[224,91,118],[76,131,230],[156,140,52],[196,93,181],[52,165,168],[166,119,82],[105,149,65],[154,145,187]];
+fn property_name(i:usize)->&'static str{match i{0=>"Permitividad ε′",1=>"Tangente de pérdidas · tan δ",_=>"Permitividad ε″"}}
 fn phase_name(phase:Phase)->&'static str{match phase{Phase::Heating=>"Calentamiento",Phase::Hold=>"Meseta / fija",Phase::Cooling=>"Enfriamiento"}}
-fn number(ui:&mut egui::Ui,label:&str,value:&mut f64,speed:f64){ui.horizontal(|ui|{ui.label(label);ui.add(egui::DragValue::new(value).speed(speed));});}
-fn metric(ui:&mut egui::Ui,label:&str,value:Option<String>){ui.group(|ui|{ui.vertical(|ui|{ui.small(label);ui.label(RichText::new(value.unwrap_or_else(||"—".into())).size(18.).strong());});});}
+fn frequency_label(f:f64)->String{if f>=1e6{format!("{:.3} MHz",f/1e6)}else if f>=1000.{format!("{:.3} kHz",f/1000.)}else{format!("{:.2} Hz",f)}}
+fn card(ui:&mut egui::Ui,body:impl FnOnce(&mut egui::Ui)){
+    let fill=if ui.visuals().dark_mode{Color32::from_rgb(29,36,46)}else{Color32::from_rgb(255,255,255)};
+    egui::Frame::group(ui.style()).fill(fill).inner_margin(egui::Margin::same(12)).show(ui,|ui|{ui.set_min_width(ui.available_width());body(ui);});
+}
+fn section(ui:&mut egui::Ui,label:&str){ui.add_space(8.);ui.separator();ui.add_space(5.);ui.label(RichText::new(label).strong().color(if ui.visuals().dark_mode{Color32::from_rgb(120,199,220)}else{Color32::from_rgb(0,99,135)}));}
+fn number(ui:&mut egui::Ui,label:&str,value:&mut f64,speed:f64){ui.horizontal(|ui|{ui.add_sized([145.,22.],egui::Label::new(label));ui.add_sized([115.,24.],egui::DragValue::new(value).speed(speed));});}
+fn metric(ui:&mut egui::Ui,label:&str,value:Option<String>){card(ui,|ui|{ui.small(label);ui.label(RichText::new(value.unwrap_or_else(||"—".into())).size(23.).strong());});}
+fn theme(ctx:&egui::Context,dark:bool){
+    let mut style=(*ctx.style()).clone();
+    style.visuals=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
+    style.visuals.panel_fill=if dark{Color32::from_rgb(17,21,28)}else{Color32::from_rgb(237,241,246)};
+    style.visuals.window_fill=if dark{Color32::from_rgb(29,36,46)}else{Color32::WHITE};
+    style.visuals.selection.bg_fill=if dark{Color32::from_rgb(27,84,103)}else{Color32::from_rgb(185,225,240)};
+    style.spacing.item_spacing=egui::vec2(8.,7.);
+    style.spacing.button_padding=egui::vec2(10.,6.);
+    ctx.set_style(style);
+}
