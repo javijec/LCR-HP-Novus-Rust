@@ -5,3 +5,5 @@ pub mod thermal;
 pub mod novus;
 
 pub mod acquisition;
+
+pub mod storage;
