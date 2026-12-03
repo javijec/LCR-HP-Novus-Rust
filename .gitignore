@@ -1,0 +1,5 @@
+/target/
+/prueba-termica/
+/extraccion-labview/
+*.csv
+*.lvm
