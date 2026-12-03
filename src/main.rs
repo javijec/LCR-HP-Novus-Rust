@@ -1,7 +1,14 @@
+#[cfg(feature = "gui")]
+mod gui;
+
 use lcr_rust::{dielectric::{calculate, Geometry}, instrument::{LcrMeter, SimulatedLcr}, sweep::frequencies};
 use std::{env, fs::OpenOptions, io::{BufWriter, Write}};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
+    #[cfg(feature = "gui")]
+    if args.len() == 1 || args.get(1).map(String::as_str) == Some("gui") {
+        return gui::launch().map_err(|e| e.to_string().into());
+    }
     if args.get(1).map(String::as_str) == Some("simulate-thermal") { return simulate_thermal(&args); }
     if args.len() != 8 || args[1] != "simulate" {
         eprintln!("Uso: lcr-rust simulate <f_min_Hz> <f_max_Hz> <puntos_decada> <diametro_mm> <espesor_mm> <salida.csv>");

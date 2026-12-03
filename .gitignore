@@ -3,3 +3,5 @@
 /extraccion-labview/
 *.csv
 *.lvm
+/mediciones/
+/prueba-termica-*/

@@ -1,11 +1,26 @@
-# LCR a T — migración Rust v0.2
-Prototipo offline; no es aún un reemplazo del sistema de laboratorio. Sin dependencias Rust externas.
+# LCR a T — migración Rust v0.3
+Prototipo offline; no es aún un reemplazo del sistema de laboratorio. GUI nativa con eframe/egui; núcleo offline sin dependencias externas.
 No se comunica con instrumentos ni escribe registros de horno.
 
-## Ejecutar (Windows, PowerShell, con Rust instalado)
+## Interfaz gráfica (v0.3)
 ```powershell
-cargo test
-cargo run -- simulate-thermal 25 30 1 1 1 10 10 1 prueba-termica
+cargo run --release
+```
+También funciona con `cargo run -- gui`. El primer build descarga eframe/egui.
+- Ciclo térmico o barrido a temperatura fija, geometrías, tensión como metadato e intervalos por década.
+- Adquisición sintética en hilo separado, inicio/parada, avance y gráficas de ε′, tan δ y ε″ vs temperatura o log10(f/Hz). Selector de frecuencia y barrido; perfil térmico virtual.
+- Potencia y setpoint sintéticos. El pico dieléctrico es ilustrativo, no experimental ni una reproducción validada de LabVIEW.
+- Guardado automático por ensayo en `mediciones/sim-<timestamp>-<suffix>/`: original.csv, convertido.csv, configuracion.txt, estado.txt. No sobrescribe. Detener conserva barridos completos; esperar el estado Detenido antes de cerrar. Interrupción abrupta o fallo de disco puede dejar archivos parciales. Cada fila marcada SIMULATION.
+- Modo real bloqueado: no abre VISA, puertos serie ni escribe al horno. Tensión no modifica el modelo.
+- CLI histórica conservada; GUI usa CSV ampliado con setpoint, potencia y tensión.
+- Linux: instalar libgl1-mesa-dev, libxkbcommon-dev, libwayland-dev y dependencias X11 si faltan.
+- CI compila GUI y ejecuta pruebas del motor, no comprueba la apertura gráfica ni instrumentos.
+- Pruebas sin compilar GUI: `cargo test --no-default-features`.
+
+## Ejecutar CLI (Windows, PowerShell, con Rust instalado)
+```powershell
+cargo test --no-default-features
+cargo run --no-default-features -- simulate-thermal 25 30 1 1 1 10 10 1 prueba-termica
 ```
 Los nueve parámetros son Tmin, Tmax, paso en °C, subida y bajada °C/min, meseta min, diámetro y espesor mm, directorio nuevo. Produce original.csv y convertido.csv, explícitamente marcados SIMULATION. La temperatura y el tiempo son virtuales. La simulación LCR heredada no modela dependencia térmica de la muestra. El barrido propuesto usa 100 Hz a 1 MHz con 4 intervalos por década; la fórmula original no fue recuperada.
 El modo `simulate` anterior sigue disponible.
@@ -18,6 +33,6 @@ El modo `simulate` anterior sigue disponible.
 - Principal: espera inicial, cálculo geométrico, programación y arranque, bucle de lectura térmica y barrido, parada. Constante 0.2 asociada al bucle pero sus conexiones faltan. El modelo térmico de esta versión es propuesto, no verificado.
 - Principal usa archivos LVM original y convertido; CSV actual es un formato nuevo, no compatible garantizado.
 - Variante de prueba utiliza Dhacel y cálculo M' y M''; no se incorpora en esta versión.
-- Compilación y pruebas Rust no ejecutadas en el entorno de generación: no hay cargo/rustc.
+- CLI v0.2 ejecutada en Windows; v0.3 requiere confirmar CI y prueba visual local.
 ## Necesario para equivalencia
 Modelo exacto y configuración serie real del Novus; diagramas de LCR a T, Grabar programa, arrancar/parar, HP y Valores Decadas; capturas del panel; ejemplo LVM. Confirmar límites de seguridad del horno y estrategia de parada con supervisión local antes de activar hardware.
