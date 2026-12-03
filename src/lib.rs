@@ -3,3 +3,5 @@ pub mod sweep;
 pub mod instrument;
 pub mod thermal;
 pub mod novus;
+
+pub mod acquisition;
