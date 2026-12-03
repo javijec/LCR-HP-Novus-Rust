@@ -1,6 +1,17 @@
-# LCR Studio — migración Rust v0.6
+# LCR Studio — 1.0.0-rc.1
 Prototipo offline; no es aún un reemplazo del sistema de laboratorio. GUI nativa con eframe/egui; núcleo offline sin dependencias externas.
-El ensayo automático sigue siendo simulado. La pestaña Instrumentos ofrece diagnóstico real; no escribe registros del horno.
+La versión candidata incorpora adquisición real experimental separada del modo simulado; el control del horno continúa local.
+
+## Release candidate 1.0
+- Programas: editor de hasta 9 segmentos, importación del perfil térmico, preview, recetas locales, lectura directa FC03 de programas 1–20 y respaldo crudo.
+- Ensayo real: barrido HP por frecuencia (Windows VISA), sin modificar tensión ni bias, lectura de frecuencia real; opcional Novus N1200 identificado por ID 48 con temperatura antes/después de cada medición. Se dispara un nuevo barrido cuando el cambio absoluto de PV respecto del inicio anterior alcanza el paso configurado. Límite de tiempo y registros; se detiene ante fallo de lectura, PV fuera de límites o cancelación. El timeout/cancelación se comprueba entre operaciones y no es un interlock.
+- Resultados reales: CSV por ensayo, etiquetas REAL, temperatura antes/después, SP crudo, MV, programa/segmento, Cp, tan delta, epsilon. Gráfica real separada de simulación. El explorador histórico sigue limitado a archivos simulados; CSV reales pueden analizarse externamente.
+- No se habilita escritura de parámetros térmicos, arranque o parada del horno. Requiere verificar modelo/firmware, escala SP, límites de muestra/horno, respaldo y protección independiente antes de implementar esas acciones. El botón Detener adquisición NO detiene el horno.
+- HP necesita preparación local Cp-D, BUS, ASCII y niveles seguros. No se ha probado en hardware. Debe contrastarse con LabVIEW antes de una versión 1.0 estable.
+- Validación: ejecutar cargo test, confirmar CI Windows/Linux, probar ID y registro 8, comparar PV con display, ensayar barrido de referencia a temperatura ambiente, comparar con LabVIEW y luego hacer ensayo térmico supervisado. No usar para operación sin supervisión.
+- Manuales: https://device.report/manual/15350245 ; https://manualzz.com/doc/28226674/hewlett-packard-4284a-precision-lcr-meter-operation-manual
+
+ La pestaña Instrumentos ofrece diagnóstico real; no escribe registros del horno.
 
 ## Monitor N1200 v0.6
 - Modelo objetivo N1200 estándar, ID de registro 8 = 48. Rechaza cualquier otro ID. Firmware en 7.
