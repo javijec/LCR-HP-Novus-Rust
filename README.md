@@ -1,7 +1,13 @@
-# LCR Studio — migración Rust v0.5
+# LCR Studio — migración Rust v0.6
 Prototipo offline; no es aún un reemplazo del sistema de laboratorio. GUI nativa con eframe/egui; núcleo offline sin dependencias externas.
 El ensayo automático sigue siendo simulado. La pestaña Instrumentos ofrece diagnóstico real; no escribe registros del horno.
 
+## Monitor N1200 v0.6
+- Modelo objetivo N1200 estándar, ID de registro 8 = 48. Rechaza cualquier otro ID. Firmware en 7.
+- Monitor de solo lectura, FC03, conexión persistente mientras esté activo, actualización aproximadamente cada segundo más latencia de consultas; se detiene ante error. Impide iniciar otros diagnósticos o ensayos desde la aplicación mientras monitorea.
+- Confirmar físicamente entrada de temperatura antes de activar. PV signed i16 / 10; unidad reg. 67; MV / 10 (% de salida). SP crudo y candidato según DPPO, pendiente contrastar con display. No usar como control de seguridad.
+- Lee estado 6/9/10, programa/segmento 72/70 y detecta bits de error de PV 0–5 del registro 10. Gráfica PV, últimas 3600 muestras en memoria; no exportación de monitor en esta versión. No hay escrituras ni programación térmica real.
+- Referencia: manual N1200, anexo protocolo 16.4 (https://manuals.plus/novus/n1200-universal-controller-manual). Validar firmware y hardware.
 ## Comunicación v0.5
 - Windows: instalar NI-VISA y el driver del adaptador GPIB (NI-488.2 si corresponde). No requiere enlazar VISA al compilar: carga dinámica de la DLL del sistema al abrir la sesión. Confirmar arquitectura de Rust/NI-VISA.
 - HP: identificar con *IDN?; prueba puntual requiere Cp-D, trigger BUS, formato ASCII y excitación ya configurada por el operador. No cambia frecuencia, tensión o bias. Lee frecuencia y tensión, ejecuta ABOR/INIT, TRIG:IMM y FETCH?, verifica SYST:ERR? y status de medición. No inicia adquisición automática.

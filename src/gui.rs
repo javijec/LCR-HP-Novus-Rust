@@ -27,7 +27,7 @@ struct Panel {
     tab:Tab,dark:bool,selected:Vec<bool>,heating:bool,hold:bool,cooling:bool,log_x:bool,log_y:bool,
     profile_path:String,archive_root:String,archive_path:String,archives:Vec<PathBuf>,export_path:String,export_property:usize,
     visa:String,serial:String,baud:u32,parity:String,slave:u8,notice:String,notice_error:bool,archived:bool,
-    stop_bits:u8,register:u16,diagnostic:Option<Receiver<(bool,String)>>,hp_report:String,novus_report:String,diagnostic_kind:u8,ports:Vec<String>,hp_confirm:bool,
+    monitor:Option<Receiver<Result<(f64,hardware::N1200Sample),String>>>,monitor_stop:Option<Arc<AtomicBool>>,monitor_data:Vec<(f64,hardware::N1200Sample)>,temperature_confirm:bool,stop_bits:u8,register:u16,diagnostic:Option<Receiver<(bool,String)>>,hp_report:String,novus_report:String,diagnostic_kind:u8,ports:Vec<String>,hp_confirm:bool,
 }
 impl Default for Panel {
     fn default()->Self {
@@ -37,11 +37,11 @@ impl Default for Panel {
         tab:Tab::Acquisition,dark:true,selected:vec![],heating:true,hold:true,cooling:true,log_x:true,log_y:false,
         profile_path:"ensayo.profile".into(),archive_root:"mediciones".into(),archive_path:String::new(),archives:vec![],export_path:"resultado.svg".into(),export_property:0,
         visa:"GPIB0::17::INSTR".into(),serial:"COM3".into(),baud:19200,parity:"Sin paridad".into(),slave:1,notice:String::new(),notice_error:false,archived:false,
-        stop_bits:1,register:1,diagnostic:None,hp_report:"Sin probar".into(),novus_report:"Sin probar".into(),diagnostic_kind:0,ports:vec![],hp_confirm:false}
+        monitor:None,monitor_stop:None,monitor_data:vec![],temperature_confirm:false,stop_bits:1,register:1,diagnostic:None,hp_report:"Sin probar".into(),novus_report:"Sin probar".into(),diagnostic_kind:0,ports:vec![],hp_confirm:false}
     }
 }
 impl Drop for Panel {
-    fn drop(&mut self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}}
+    fn drop(&mut self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}if let Some(flag)=&self.monitor_stop{flag.store(true,Ordering::Relaxed);}}
 }
 impl Panel {
     fn running(&self)->bool {self.rx.is_some()}
@@ -53,7 +53,7 @@ impl Panel {
         s
     }
     fn start(&mut self,ctx:&egui::Context) {
-        if self.running()||self.real||self.diagnostic.is_some(){return;}
+        if self.running()||self.real||self.diagnostic.is_some()||self.monitor.is_some(){return;}
         let s=self.settings();
         let plan=match s.plan(){Ok(p)=>p,Err(e)=>{self.error=true;self.status=e;return;}};
         let(tx,rx)=mpsc::channel();
@@ -135,7 +135,7 @@ impl Panel {
         });
         ui.separator();
         ui.horizontal(|ui|{
-            if ui.add_enabled(!running&&!self.real&&self.diagnostic.is_none(),egui::Button::new(RichText::new("▶ Iniciar").strong())).clicked(){self.start(ctx);}
+            if ui.add_enabled(!running&&!self.real&&self.diagnostic.is_none()&&self.monitor.is_none(),egui::Button::new(RichText::new("▶ Iniciar").strong())).clicked(){self.start(ctx);}
             if ui.add_enabled(running,egui::Button::new("■ Detener")).clicked(){self.stop();}
         });
         if !running&&!self.real{
@@ -194,7 +194,7 @@ impl Panel {
         SerialConfig{port:self.serial.clone(),baud:self.baud,parity:match self.parity.as_str(){"Par"=>Parity::Even,"Impar"=>Parity::Odd,_=>Parity::None},stop_bits:self.stop_bits,slave:self.slave}
     }
     fn launch_diagnostic(&mut self,ctx:&egui::Context,kind:u8,work:impl FnOnce()->Result<String,String>+Send+'static){
-        if self.diagnostic.is_some()||self.running(){return;}
+        if self.diagnostic.is_some()||self.running()||self.monitor.is_some(){return;}
         let(tx,rx)=mpsc::channel();let ctx=ctx.clone();
         match thread::Builder::new().name("hardware-diagnostic".into()).spawn(move||{
             let result=match work(){Ok(s)=>(true,s),Err(e)=>(false,e)};
@@ -212,8 +212,72 @@ impl Panel {
         match self.diagnostic_kind{0=>self.hp_report=report,1=>self.novus_report=report,_=>{}}
         self.notice=if ok{"Diagnóstico finalizado. Sesión cerrada.".into()}else{"Diagnóstico fallido. Sesión cerrada.".into()};self.notice_error=!ok;
     }
+    fn start_monitor(&mut self,ctx:&egui::Context){
+        if self.running()||self.diagnostic.is_some()||self.monitor.is_some()||!self.temperature_confirm{return;}
+        let config=self.serial_config();let(tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
+        let stop=flag.clone();let repaint=ctx.clone();
+        match thread::Builder::new().name("n1200-monitor".into()).spawn(move||{
+            let result=(||->Result<(),String>{
+                let mut session=hardware::N1200Monitor::open(&config)?;
+                let start=std::time::Instant::now();
+                while !stop.load(Ordering::Relaxed){
+                    let reading=session.sample()?;
+                    if tx.send(Ok((start.elapsed().as_secs_f64(),reading))).is_err(){break;}
+                    repaint.request_repaint();
+                    for _ in 0..10{if stop.load(Ordering::Relaxed){break;}thread::sleep(Duration::from_millis(100));}
+                }
+                Ok(())
+            })();
+            if let Err(e)=result{let _=tx.send(Err(e));}repaint.request_repaint();
+        }){
+            Ok(_)=>{self.monitor=Some(rx);self.monitor_stop=Some(flag);self.monitor_data.clear();self.novus_report="Identificando N1200…".into();}
+            Err(e)=>self.tell(Err(e.to_string()),""),
+        }
+    }
+    fn poll_monitor(&mut self){
+        for _ in 0..64{
+            let ev=match &self.monitor{Some(rx)=>rx.try_recv(),None=>break};
+            match ev{
+                Ok(Ok(v))=>{self.monitor_data.push(v);if self.monitor_data.len()>3600{self.monitor_data.remove(0);}self.novus_report="N1200 identificado (ID 48); monitor activo.".into();}
+                Ok(Err(e))=>{self.novus_report=format!("ERROR: {e}");self.monitor=None;self.monitor_stop=None;break;}
+                Err(TryRecvError::Empty)=>break,
+                Err(TryRecvError::Disconnected)=>{self.monitor=None;self.monitor_stop=None;self.novus_report="Monitor detenido; puerto cerrado.".into();break;}
+            }
+        }
+    }
+    fn monitor_panel(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        card(ui,|ui|{
+            ui.heading("N1200 · Telemetría real");
+            ui.small("Solo lectura FC03. El programa no controla ni detiene el horno.");
+            let active=self.monitor.is_some();
+            ui.add_enabled_ui(!active,|ui|{ui.checkbox(&mut self.temperature_confirm,"Confirmo que la entrada del Novus está configurada para medir temperatura.");});
+            ui.horizontal(|ui|{
+                if ui.add_enabled(!active&&!self.running()&&self.diagnostic.is_none()&&self.temperature_confirm,egui::Button::new("Iniciar monitor")).clicked(){self.start_monitor(ctx);}
+                if ui.add_enabled(active,egui::Button::new("Detener monitor")).clicked(){if let Some(flag)=&self.monitor_stop{flag.store(true,Ordering::Relaxed);}}
+            });
+            ui.label(if active{"Sesión de lectura activa; último dato recibido."}else{"Sin sesión activa; los datos anteriores son históricos."});
+            if let Some((_,s))=self.monitor_data.last(){
+                let unit=if s.celsius{"°C"}else{"°F"};
+                ui.columns(3,|c|{
+                    metric(&mut c[0],"PV medida",Some(if s.pv_fault(){"FALLO SENSOR".into()}else{format!("{:.1} {unit}",s.pv)}));
+                    metric(&mut c[1],"SP provisional",Some(format!("{:.3} {unit}",s.sp_display_candidate)));
+                    metric(&mut c[2],"MV salida",Some(format!("{:.1} %",s.power)));
+                });
+                ui.label(format!("Firmware {} · Tipo entrada {} · DPPO {} · SP crudo {}",s.firmware,s.input_type,s.dppo,s.sp_raw));
+                ui.label(format!("Control {} · Programa {} · Segmento {} · Estados {:04X}/{:04X}/{:04X}",if s.control_enabled(){"habilitado"}else{"deshabilitado"},s.program,s.segment,s.status1,s.status2,s.status3));
+                if s.pv_fault(){ui.colored_label(ui.visuals().error_fg_color,"Bits de fallo de PV activos: no utilizar la lectura como temperatura válida.");}
+                ui.small("SP provisional según DPPO: comparar con display antes de usar. MV es salida de control, no potencia eléctrica medida.");
+                let current_unit=s.celsius;
+                let points:Vec<[f64;2]>=self.monitor_data.iter().filter(|(_,s)|!s.pv_fault()&&s.celsius==current_unit).map(|(t,s)|[*t,s.pv]).collect();
+                Plot::new("n1200-pv").height(200.).x_axis_label("Tiempo real (s)").y_axis_label(unit).show(ui,|p|{
+                    if points.len()==1{p.points(Points::new(points).name("PV"));}
+                    else{p.line(Line::new(points).name("PV"));}
+                });
+            }
+        });
+    }
     fn instrument_page(&mut self,ui:&mut egui::Ui){
-        let busy=self.running()||self.diagnostic.is_some();
+        let busy=self.running()||self.diagnostic.is_some()||self.monitor.is_some();
         let ctx=ui.ctx().clone();
         ui.heading("Instrumentos");
         ui.label("Diagnóstico real independiente de la simulación. Las sesiones se cierran al terminar. No habilita el ensayo automático ni el horno.");
@@ -254,12 +318,13 @@ impl Panel {
                     if !self.ports.is_empty(){
                         egui::ComboBox::from_id_salt("serial-ports").selected_text(&self.serial).show_ui(ui,|ui|{for p in &self.ports{ui.selectable_value(&mut self.serial,p.clone(),p);}});
                     }
-                    ui.horizontal(|ui|{ui.label("Baud rate");egui::ComboBox::from_id_salt("baud").selected_text(self.baud.to_string()).show_ui(ui,|ui|{for b in [9600,19200,38400]{ui.selectable_value(&mut self.baud,b,b.to_string());}});});
+                    ui.horizontal(|ui|{ui.label("Baud rate");egui::ComboBox::from_id_salt("baud").selected_text(self.baud.to_string()).show_ui(ui,|ui|{for b in [1200,2400,4800,9600,19200,38400,57600,115200]{ui.selectable_value(&mut self.baud,b,b.to_string());}});});
                     ui.horizontal(|ui|{ui.label("Paridad");egui::ComboBox::from_id_salt("parity").selected_text(&self.parity).show_ui(ui,|ui|{for p in ["Sin paridad","Par","Impar"]{ui.selectable_value(&mut self.parity,p.to_owned(),p);}});});
                     ui.horizontal(|ui|{ui.label("Bits de parada (8 datos)");ui.selectable_value(&mut self.stop_bits,1,"1");ui.selectable_value(&mut self.stop_bits,2,"2");});
                     ui.horizontal(|ui|{ui.label("Dirección esclavo");ui.add(egui::DragValue::new(&mut self.slave).range(1..=247));});
                     ui.horizontal(|ui|{ui.label("Registro PDU (base 0)");ui.add(egui::DragValue::new(&mut self.register));});
                     if ui.button("Leer registro").clicked(){let c=self.serial_config();let a=self.register;self.launch_diagnostic(&ctx,1,move||hardware::probe_novus(&c,&[a]));}
+                    if ui.button("Identificar (registros 7 y 8)").clicked(){let c=self.serial_config();self.launch_diagnostic(&ctx,1,move||hardware::probe_novus(&c,&[7,8]));}
                     if ui.button("Leer candidatos 0, 1, 2, 30").clicked(){let c=self.serial_config();self.launch_diagnostic(&ctx,1,move||hardware::probe_novus(&c,&[0,1,2,30]));}
                 });
                 ui.label(RichText::new("Valores crudos u16/i16, sin asumir escala ni significado. No hay escrituras.").color(ui.visuals().warn_fg_color));
@@ -273,6 +338,7 @@ impl Panel {
             ui.label("Si no responde: cerrar LabVIEW y NI MAX Test Panel, verificar cable/COM, dirección, velocidad, paridad y bits de parada.");
             ui.small("El proyecto original contiene configuraciones serie contradictorias. No se realiza un escaneo automático de direcciones ni escrituras.");
         });
+        ui.add_space(12.);self.monitor_panel(ui,&ctx);
     }
     fn results_page(&mut self,ui:&mut egui::Ui){
         ui.heading("Resultados");
@@ -356,7 +422,7 @@ impl Panel {
                 ui.label(format!("Tensión de referencia: {:.2} V",self.s.voltage));
             }
             ui.add_space(8.);
-            if ui.add_enabled(!running&&!self.real&&self.diagnostic.is_none(),egui::Button::new(RichText::new("▶  Iniciar ensayo").strong()).fill(Color32::from_rgb(24,107,86)).min_size(egui::vec2(ui.available_width(),36.))).clicked(){self.start(ctx);}
+            if ui.add_enabled(!running&&!self.real&&self.diagnostic.is_none()&&self.monitor.is_none(),egui::Button::new(RichText::new("▶  Iniciar ensayo").strong()).fill(Color32::from_rgb(24,107,86)).min_size(egui::vec2(ui.available_width(),36.))).clicked(){self.start(ctx);}
             if ui.add_enabled(running,egui::Button::new(RichText::new("■  Detener").strong()).min_size(egui::vec2(ui.available_width(),34.))).clicked(){self.stop();}
             if ui.add_enabled(!running,egui::Button::new("Editar configuración")).clicked(){self.tab=Tab::Configuration;}
             if self.real{ui.colored_label(ui.visuals().warn_fg_color,"Modo real bloqueado.");}
@@ -476,7 +542,7 @@ impl Panel {
 }
 impl eframe::App for Panel{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
-        self.poll();self.poll_diagnostic();if self.running()||self.diagnostic.is_some(){ctx.request_repaint_after(Duration::from_millis(33));}
+        self.poll();self.poll_diagnostic();self.poll_monitor();if self.running()||self.diagnostic.is_some()||self.monitor.is_some(){ctx.request_repaint_after(Duration::from_millis(33));}
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.add_space(5.);
             ui.horizontal_wrapped(|ui|{
@@ -485,7 +551,7 @@ impl eframe::App for Panel{
                 ui.colored_label(ui.visuals().warn_fg_color,"● ADQUISICIÓN SIMULADA");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.button(if self.dark{"Tema claro"}else{"Tema oscuro"}).clicked(){self.dark=!self.dark;theme(ctx,self.dark);}
-                    ui.small("v0.5");
+                    ui.small("v0.6");
                 });
             });
             ui.add_space(5.);
@@ -500,7 +566,7 @@ impl eframe::App for Panel{
             ui.horizontal_wrapped(|ui|{
                 ui.label(if self.running(){"● Motor en ejecución"}else{"● Motor disponible"});
                 ui.separator();ui.label(if self.archived{"Archivo de simulación"}else{"Datos sintéticos"});
-                ui.separator();ui.label(if self.diagnostic.is_some(){"Diagnóstico hardware en curso"}else{"Sesiones de diagnóstico cerradas"});
+                ui.separator();ui.label(if self.monitor.is_some(){"Monitor N1200 activo"}else if self.diagnostic.is_some(){"Diagnóstico hardware en curso"}else{"Sesiones de diagnóstico cerradas"});
             });
         });
         if self.tab==Tab::Acquisition{
