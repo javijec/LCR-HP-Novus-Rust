@@ -170,6 +170,39 @@ mod visa{
             if !id.split(',').any(|s|s.trim().eq_ignore_ascii_case("4284A")){return Err(format!("El instrumento no se identifica como HP 4284A: {id}"));}Ok(id)
         }
     }
+    pub struct HpSession{session:Session,id:String}
+    impl HpSession{
+        pub fn open(resource:&str)->Result<Self>{
+            let mut session=Session::open(resource)?;let id=session.identify()?;
+            let mode=session.query("FUNC:IMP?")?;
+            let trigger=session.query("TRIG:SOUR?")?;
+            let form=session.query("FORM?")?;
+            if !mode.eq_ignore_ascii_case("CPD")||!trigger.eq_ignore_ascii_case("BUS")||!form.to_ascii_uppercase().starts_with("ASC"){
+                return Err(format!("Configurar HP en Cp-D, BUS y ASCII. Actual: {mode}/{trigger}/{form}"));
+            }
+            // The operator configures voltage, DC bias, correction and fixture locally.
+            Ok(Self{session,id})
+        }
+        pub fn point(&mut self,target:f64,max_voltage:f64)->Result<HpReading>{
+            if !(20.0..=1e6).contains(&target)||!(0.005..=2.0).contains(&max_voltage){return Err("Frecuencia o límite de tensión inválidos".into());}
+            let s=&mut self.session;
+            let voltage_v:f64=s.query("VOLT?")?.parse().map_err(|_|"Tensión HP inválida")?;
+            if !(0.005..=max_voltage+1e-9).contains(&voltage_v){return Err(format!("Tensión actual {voltage_v} V supera el límite o no es válida."));}
+            // Changing frequency is the only oscillator setting written by the sweep.
+            s.write(&format!("FREQ {target:.9}"))?;
+            let frequency_hz:f64=s.query("FREQ?")?.parse().map_err(|_|"Frecuencia HP inválida")?;
+            if !(20.0..=1e6).contains(&frequency_hz){return Err("Frecuencia devuelta fuera de rango".into());}
+            let error=s.query("SYST:ERR?")?;
+            if error.split(',').next().and_then(|x|x.trim().parse::<i32>().ok())!=Some(0){return Err(format!("HP antes de disparar: {error}"));}
+            s.write("TRIG:IMM")?;
+            let raw=s.query("FETCH?")?;
+            let error=s.query("SYST:ERR?")?;
+            if error.split(',').next().and_then(|x|x.trim().parse::<i32>().ok())!=Some(0){return Err(format!("HP después de disparar: {error}"));}
+            let value=crate::instrument::parse_hp_fetch(&raw)?;
+            if value.capacitance_f<=0.{return Err(format!("Cp inválida: {raw}"));}
+            Ok(HpReading{id:self.id.clone(),frequency_hz,voltage_v,capacitance_f:value.capacitance_f,tan_delta:value.tan_delta,raw})
+        }
+    }
     pub fn identify(resource:&str)->Result<String>{Session::open(resource)?.identify()}
     pub fn measure(resource:&str)->Result<HpReading>{
         let mut s=Session::open(resource)?;let id=s.identify()?;
@@ -207,4 +240,31 @@ mod tests{
         assert_eq!(decode(1,&f).unwrap(),0x1234);assert!(decode(2,&f).is_err());f[3]^=1;assert!(decode(1,&f).is_err());
     }
     #[test]fn exception(){let mut f=vec![1,0x83,2];f.extend_from_slice(&crc(&f).to_le_bytes());assert!(decode(1,&f).unwrap_err().contains("0x02"));}
+}
+
+#[cfg(windows)]
+pub use visa::HpSession;
+#[cfg(not(windows))]
+pub struct HpSession;
+#[cfg(not(windows))]
+impl HpSession{
+    pub fn open(_: &str)->Result<Self>{Err("VISA real disponible solo en Windows".into())}
+    pub fn point(&mut self,_:f64,_:f64)->Result<HpReading>{Err("VISA no disponible".into())}
+}
+#[derive(Clone,Debug)]
+pub struct ProgramRaw{
+    pub slot:u16,pub time_base:u16,pub dppo:u16,pub unit:u16,pub tolerance:u16,pub link:u16,
+    pub times:Vec<u16>,pub setpoints:Vec<i16>,pub events:Vec<u16>,
+}
+/// Direct addressing: does not change the editor selection, SP, enable or running program.
+pub fn read_program(c:&SerialConfig,slot:u16)->Result<ProgramRaw>{
+    if !(1..=20).contains(&slot){return Err("Programa fuera de 1–20".into());}
+    let mut monitor=N1200Monitor::open(c)?;
+    let p=monitor.port.as_mut();let s=monitor.slave;let i=slot-1;
+    let time_base=read_many(p,s,14,1)?[0];let dppo=read_many(p,s,30,1)?[0];let unit=read_many(p,s,67,1)?[0];
+    let tolerance=read_many(p,s,280+i,1)?[0];let link=read_many(p,s,300+i,1)?[0];
+    let times=read_many(p,s,320+9*i,9)?;
+    let setpoints=read_many(p,s,500+10*i,10)?.into_iter().map(|v|v as i16).collect();
+    let events=read_many(p,s,100+9*i,9)?;
+    Ok(ProgramRaw{slot,time_base,dppo,unit,tolerance,link,times,setpoints,events})
 }
