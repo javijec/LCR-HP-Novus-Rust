@@ -7,3 +7,5 @@ pub mod novus;
 pub mod acquisition;
 
 pub mod storage;
+
+pub mod hardware;
