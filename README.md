@@ -1,6 +1,15 @@
-# LCR Studio — migración Rust v0.4
+# LCR Studio — migración Rust v0.5
 Prototipo offline; no es aún un reemplazo del sistema de laboratorio. GUI nativa con eframe/egui; núcleo offline sin dependencias externas.
-No se comunica con instrumentos ni escribe registros de horno.
+El ensayo automático sigue siendo simulado. La pestaña Instrumentos ofrece diagnóstico real; no escribe registros del horno.
+
+## Comunicación v0.5
+- Windows: instalar NI-VISA y el driver del adaptador GPIB (NI-488.2 si corresponde). No requiere enlazar VISA al compilar: carga dinámica de la DLL del sistema al abrir la sesión. Confirmar arquitectura de Rust/NI-VISA.
+- HP: identificar con *IDN?; prueba puntual requiere Cp-D, trigger BUS, formato ASCII y excitación ya configurada por el operador. No cambia frecuencia, tensión o bias. Lee frecuencia y tensión, ejecuta ABOR/INIT, TRIG:IMM y FETCH?, verifica SYST:ERR? y status de medición. No inicia adquisición automática.
+- Novus: RTU 8 bits, baud/paridad/stop/slave configurables, FC03 registro individual. Candidatos PDU 0,1,2,30 recuperados del análisis previo; respuesta cruda con CRC, dirección, longitud y excepciones verificados. Sin escrituras, ni interpretación como PV/SP/potencia hasta confirmar modelo.
+- Diagnóstico en hilo separado con timeout de VISA 5 s por lectura y serie 1.5 s por operación; sin sesiones persistentes. Cerrar LabVIEW y paneles de NI MAX antes de probar. No correr diagnósticos sobre una medición activa de otro software.
+- Linux: diagnóstico Modbus disponible; VISA todavía solo Windows. No se ha probado físicamente.
+- Referencias: https://www.ni.com/docs/en-US/bundle/ni-visa-api-ref/page/ni-visa-api-ref/viopen.html ; https://manualzz.com/doc/28226674/hewlett-packard-4284a-precision-lcr-meter-operation-manual ; https://www.modbus.org/file/secure/modbusprotocolspecification.pdf
+
 
 ## Interfaz gráfica (v0.4)
 - Cuatro pestañas, tema claro/oscuro, panel compacto de adquisición y tarjetas de indicadores.
@@ -8,7 +17,7 @@ No se comunica con instrumentos ni escribe registros de horno.
 - Perfiles locales .profile: guardado y carga de parámetros sin sobrescribir archivos existentes.
 - Resultados: abrir pares CSV de simulaciones v0.2+; buscar carpetas bajo una raíz configurable; tabla de barrido.
 - Exportación de CSV original/convertido, SVG vectorial de las series seleccionadas y LVM experimental (no verificado contra LabVIEW).
-- Los parámetros de instrumentos son referencias de sesión, diagnóstico solo sintáctico; no hay conexión ni persistencia de drivers.
+- Los parámetros de instrumentos son referencias de sesión; diagnóstico físico bajo demanda, sin persistencia de ajustes.
 - La estética y el funcionamiento gráfico requieren prueba local; CI compila y prueba el núcleo.
 
 ### Ejecutar

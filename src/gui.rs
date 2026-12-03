@@ -1,6 +1,7 @@
 //! Native front panel. Simulation is the only enabled backend.
 use eframe::egui::{self,Color32,RichText};
 use lcr_rust::storage::{self,Series};
+use lcr_rust::hardware::{self,Parity,SerialConfig};
 use egui_plot::{Legend,Line,Plot,PlotPoints,Points};
 use lcr_rust::{acquisition::{self,Mode,Settings,Summary,Sweep,Reading},dielectric::Geometry,thermal::Phase};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,TryRecvError}},thread,time::Duration};
@@ -26,6 +27,7 @@ struct Panel {
     tab:Tab,dark:bool,selected:Vec<bool>,heating:bool,hold:bool,cooling:bool,log_x:bool,log_y:bool,
     profile_path:String,archive_root:String,archive_path:String,archives:Vec<PathBuf>,export_path:String,export_property:usize,
     visa:String,serial:String,baud:u32,parity:String,slave:u8,notice:String,notice_error:bool,archived:bool,
+    stop_bits:u8,register:u16,diagnostic:Option<Receiver<(bool,String)>>,hp_report:String,novus_report:String,diagnostic_kind:u8,ports:Vec<String>,hp_confirm:bool,
 }
 impl Default for Panel {
     fn default()->Self {
@@ -34,7 +36,8 @@ impl Default for Panel {
         freq_index:0,sweep_index:0,follow:true,axis:Axis::Temperature,dir:None,
         tab:Tab::Acquisition,dark:true,selected:vec![],heating:true,hold:true,cooling:true,log_x:true,log_y:false,
         profile_path:"ensayo.profile".into(),archive_root:"mediciones".into(),archive_path:String::new(),archives:vec![],export_path:"resultado.svg".into(),export_property:0,
-        visa:"GPIB0::17::INSTR".into(),serial:"COM3".into(),baud:19200,parity:"Sin paridad".into(),slave:1,notice:String::new(),notice_error:false,archived:false}
+        visa:"GPIB0::17::INSTR".into(),serial:"COM3".into(),baud:19200,parity:"Sin paridad".into(),slave:1,notice:String::new(),notice_error:false,archived:false,
+        stop_bits:1,register:1,diagnostic:None,hp_report:"Sin probar".into(),novus_report:"Sin probar".into(),diagnostic_kind:0,ports:vec![],hp_confirm:false}
     }
 }
 impl Drop for Panel {
@@ -50,7 +53,7 @@ impl Panel {
         s
     }
     fn start(&mut self,ctx:&egui::Context) {
-        if self.running()||self.real{return;}
+        if self.running()||self.real||self.diagnostic.is_some(){return;}
         let s=self.settings();
         let plan=match s.plan(){Ok(p)=>p,Err(e)=>{self.error=true;self.status=e;return;}};
         let(tx,rx)=mpsc::channel();
@@ -132,7 +135,7 @@ impl Panel {
         });
         ui.separator();
         ui.horizontal(|ui|{
-            if ui.add_enabled(!running&&!self.real,egui::Button::new(RichText::new("▶ Iniciar").strong())).clicked(){self.start(ctx);}
+            if ui.add_enabled(!running&&!self.real&&self.diagnostic.is_none(),egui::Button::new(RichText::new("▶ Iniciar").strong())).clicked(){self.start(ctx);}
             if ui.add_enabled(running,egui::Button::new("■ Detener")).clicked(){self.stop();}
         });
         if !running&&!self.real{
@@ -187,47 +190,88 @@ impl Panel {
             }
         });
     }
+    fn serial_config(&self)->SerialConfig{
+        SerialConfig{port:self.serial.clone(),baud:self.baud,parity:match self.parity.as_str(){"Par"=>Parity::Even,"Impar"=>Parity::Odd,_=>Parity::None},stop_bits:self.stop_bits,slave:self.slave}
+    }
+    fn launch_diagnostic(&mut self,ctx:&egui::Context,kind:u8,work:impl FnOnce()->Result<String,String>+Send+'static){
+        if self.diagnostic.is_some()||self.running(){return;}
+        let(tx,rx)=mpsc::channel();let ctx=ctx.clone();
+        match thread::Builder::new().name("hardware-diagnostic".into()).spawn(move||{
+            let result=match work(){Ok(s)=>(true,s),Err(e)=>(false,e)};
+            let _=tx.send(result);ctx.request_repaint();
+        }){
+            Ok(_)=>{self.diagnostic_kind=kind;self.diagnostic=Some(rx);self.notice="Consultando instrumento…".into();self.notice_error=false;}
+            Err(e)=>self.tell(Err(e.to_string()),""),
+        }
+    }
+    fn poll_diagnostic(&mut self){
+        let event=match &self.diagnostic{Some(rx)=>rx.try_recv(),None=>return};
+        let(ok,message)=match event{Ok(v)=>v,Err(TryRecvError::Empty)=>return,Err(TryRecvError::Disconnected)=>(false,"Diagnóstico interrumpido".into())};
+        self.diagnostic=None;
+        let report=format!("{}\n{}",if ok{"Respuesta recibida"}else{"ERROR"},message);
+        match self.diagnostic_kind{0=>self.hp_report=report,1=>self.novus_report=report,_=>{}}
+        self.notice=if ok{"Diagnóstico finalizado. Sesión cerrada.".into()}else{"Diagnóstico fallido. Sesión cerrada.".into()};self.notice_error=!ok;
+    }
     fn instrument_page(&mut self,ui:&mut egui::Ui){
+        let busy=self.running()||self.diagnostic.is_some();
+        let ctx=ui.ctx().clone();
         ui.heading("Instrumentos");
-        ui.label("Configuración de referencia y diagnóstico local. No se abre ninguna conexión física.");
+        ui.label("Diagnóstico real independiente de la simulación. Las sesiones se cierran al terminar. No habilita el ensayo automático ni el horno.");
         ui.add_space(12.);
         ui.columns(2,|cols|{
             card(&mut cols[0],|ui|{
-                ui.horizontal(|ui|{ui.heading("HP 4284A");ui.label(RichText::new("OFFLINE").color(ui.visuals().warn_fg_color));});
-                ui.label("Medidor LCR · GPIB / VISA");
-                ui.add_space(12.);
-                ui.add_enabled_ui(!self.running(),|ui|{ui.label("Recurso VISA");ui.text_edit_singleline(&mut self.visa);});
-                ui.label("Modo previsto: Cp-D");
-                ui.label("Driver de comunicación: pendiente");
-                if ui.button("Validar formato local").clicked(){
-                    let valid=self.visa.starts_with("GPIB")&&self.visa.ends_with("::INSTR")&&self.visa.split("::").nth(1).and_then(|s|s.parse::<u8>().ok()).is_some_and(|v|v<=30);
-                    self.tell(if valid{Ok(())}else{Err("Recurso GPIB inválido".into())},"Formato local válido; no se ha probado el instrumento.");
-                }
+                ui.heading("HP 4284A");ui.label("GPIB / NI-VISA · Windows");
+                ui.add_enabled_ui(!busy,|ui|{
+                    ui.label("Recurso VISA");if ui.text_edit_singleline(&mut self.visa).changed(){self.hp_report="Configuración modificada; sin probar".into();self.hp_confirm=false;}
+                    if ui.button("Identificar instrumento (*IDN?)").clicked(){
+                        let resource=self.visa.trim().to_owned();self.launch_diagnostic(&ctx,0,move||hardware::hp_identify(&resource));
+                    }
+                    ui.separator();
+                    ui.label("Medición puntual Cp-D");
+                    ui.small("Configurar en el HP: Cp-D, disparo BUS, ASCII, frecuencia y tensión seguras para la muestra. No cambia excitación ni bias; envía disparo.");
+                    ui.checkbox(&mut self.hp_confirm,"Confirmo que la muestra y el HP están preparados.");
+                    if ui.add_enabled(self.hp_confirm,egui::Button::new("Disparar y leer Cp-D")).clicked(){
+                        self.hp_confirm=false;
+                        let resource=self.visa.trim().to_owned();
+                        self.launch_diagnostic(&ctx,0,move||{
+                            let r=hardware::hp_measure(&resource)?;
+                            Ok(format!("{}\nFrecuencia: {:.6} Hz\nTensión: {:.6} V\nCp: {:.9e} F ({:.6} pF)\ntan δ: {:.9e}\nRespuesta: {}",r.id,r.frequency_hz,r.voltage_v,r.capacitance_f,r.capacitance_f*1e12,r.tan_delta,r.raw))
+                        });
+                    }
+                });
+                ui.separator();ui.strong("Último resultado HP");
+                ui.monospace(&self.hp_report);
             });
             card(&mut cols[1],|ui|{
-                ui.horizontal(|ui|{ui.heading("Novus");ui.label(RichText::new("OFFLINE").color(ui.visuals().warn_fg_color));});
-                ui.label("Controlador térmico · Modbus RTU");
-                ui.add_space(12.);
-                ui.add_enabled_ui(!self.running(),|ui|{
-                    ui.label("Puerto serie");ui.text_edit_singleline(&mut self.serial);
+                ui.heading("Novus");ui.label("RS-485 / Modbus RTU · solo función 03");
+                ui.add_enabled_ui(!busy,|ui|{
+                    ui.horizontal(|ui|{
+                        ui.label("Puerto");ui.text_edit_singleline(&mut self.serial);
+                    });
+                    if ui.button("Enumerar puertos").clicked(){
+                        match hardware::ports(){Ok(p)=>{self.ports=p;self.tell(Ok(()),"Puertos enumerados.");},Err(e)=>self.tell(Err(e),"")}
+                    }
+                    if !self.ports.is_empty(){
+                        egui::ComboBox::from_id_salt("serial-ports").selected_text(&self.serial).show_ui(ui,|ui|{for p in &self.ports{ui.selectable_value(&mut self.serial,p.clone(),p);}});
+                    }
                     ui.horizontal(|ui|{ui.label("Baud rate");egui::ComboBox::from_id_salt("baud").selected_text(self.baud.to_string()).show_ui(ui,|ui|{for b in [9600,19200,38400]{ui.selectable_value(&mut self.baud,b,b.to_string());}});});
                     ui.horizontal(|ui|{ui.label("Paridad");egui::ComboBox::from_id_salt("parity").selected_text(&self.parity).show_ui(ui,|ui|{for p in ["Sin paridad","Par","Impar"]{ui.selectable_value(&mut self.parity,p.to_owned(),p);}});});
-                    ui.horizontal(|ui|{ui.label("Dirección candidata");ui.add(egui::DragValue::new(&mut self.slave).range(1..=247));});
+                    ui.horizontal(|ui|{ui.label("Bits de parada (8 datos)");ui.selectable_value(&mut self.stop_bits,1,"1");ui.selectable_value(&mut self.stop_bits,2,"2");});
+                    ui.horizontal(|ui|{ui.label("Dirección esclavo");ui.add(egui::DragValue::new(&mut self.slave).range(1..=247));});
+                    ui.horizontal(|ui|{ui.label("Registro PDU (base 0)");ui.add(egui::DragValue::new(&mut self.register));});
+                    if ui.button("Leer registro").clicked(){let c=self.serial_config();let a=self.register;self.launch_diagnostic(&ctx,1,move||hardware::probe_novus(&c,&[a]));}
+                    if ui.button("Leer candidatos 0, 1, 2, 30").clicked(){let c=self.serial_config();self.launch_diagnostic(&ctx,1,move||hardware::probe_novus(&c,&[0,1,2,30]));}
                 });
-                ui.label(RichText::new("Modelo y mapa de registros pendientes de validar.").color(ui.visuals().warn_fg_color));
-                if ui.button("Validar formato local").clicked(){
-                    let valid=!self.serial.trim().is_empty()&&self.slave>=1&&self.slave<=247;
-                    self.tell(if valid{Ok(())}else{Err("Puerto o dirección inválidos".into())},"Parámetros locales válidos; comunicación no probada.");
-                }
+                ui.label(RichText::new("Valores crudos u16/i16, sin asumir escala ni significado. No hay escrituras.").color(ui.visuals().warn_fg_color));
+                ui.separator();ui.strong("Último resultado Modbus");ui.monospace(&self.novus_report);
             });
         });
         ui.add_space(12.);
         card(ui,|ui|{
             ui.heading("Diagnóstico del sistema");
-            ui.label("Motor de adquisición: disponible · simulación únicamente");
-            ui.label("HP: sin sesión VISA · Novus: puerto cerrado · no se emiten escrituras");
-            ui.label("Los ajustes de esta página son de referencia durante la sesión; no habilitan ni persisten drivers.");
             self.notice(ui);
+            ui.label("Si no responde: cerrar LabVIEW y NI MAX Test Panel, verificar cable/COM, dirección, velocidad, paridad y bits de parada.");
+            ui.small("El proyecto original contiene configuraciones serie contradictorias. No se realiza un escaneo automático de direcciones ni escrituras.");
         });
     }
     fn results_page(&mut self,ui:&mut egui::Ui){
@@ -312,7 +356,7 @@ impl Panel {
                 ui.label(format!("Tensión de referencia: {:.2} V",self.s.voltage));
             }
             ui.add_space(8.);
-            if ui.add_enabled(!running&&!self.real,egui::Button::new(RichText::new("▶  Iniciar ensayo").strong()).fill(Color32::from_rgb(24,107,86)).min_size(egui::vec2(ui.available_width(),36.))).clicked(){self.start(ctx);}
+            if ui.add_enabled(!running&&!self.real&&self.diagnostic.is_none(),egui::Button::new(RichText::new("▶  Iniciar ensayo").strong()).fill(Color32::from_rgb(24,107,86)).min_size(egui::vec2(ui.available_width(),36.))).clicked(){self.start(ctx);}
             if ui.add_enabled(running,egui::Button::new(RichText::new("■  Detener").strong()).min_size(egui::vec2(ui.available_width(),34.))).clicked(){self.stop();}
             if ui.add_enabled(!running,egui::Button::new("Editar configuración")).clicked(){self.tab=Tab::Configuration;}
             if self.real{ui.colored_label(ui.visuals().warn_fg_color,"Modo real bloqueado.");}
@@ -432,16 +476,16 @@ impl Panel {
 }
 impl eframe::App for Panel{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
-        self.poll();if self.running(){ctx.request_repaint_after(Duration::from_millis(33));}
+        self.poll();self.poll_diagnostic();if self.running()||self.diagnostic.is_some(){ctx.request_repaint_after(Duration::from_millis(33));}
         egui::TopBottomPanel::top("header").show(ctx,|ui|{
             ui.add_space(5.);
             ui.horizontal_wrapped(|ui|{
                 ui.label(RichText::new("LCR Studio").size(24.).strong());
                 ui.label("HP 4284A  /  Novus");
-                ui.colored_label(ui.visuals().warn_fg_color,"● SIMULACIÓN OFFLINE");
+                ui.colored_label(ui.visuals().warn_fg_color,"● ADQUISICIÓN SIMULADA");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.button(if self.dark{"Tema claro"}else{"Tema oscuro"}).clicked(){self.dark=!self.dark;theme(ctx,self.dark);}
-                    ui.small("v0.4");
+                    ui.small("v0.5");
                 });
             });
             ui.add_space(5.);
@@ -456,7 +500,7 @@ impl eframe::App for Panel{
             ui.horizontal_wrapped(|ui|{
                 ui.label(if self.running(){"● Motor en ejecución"}else{"● Motor disponible"});
                 ui.separator();ui.label(if self.archived{"Archivo de simulación"}else{"Datos sintéticos"});
-                ui.separator();ui.label("VISA: desconectado");ui.separator();ui.label("Modbus: desconectado");
+                ui.separator();ui.label(if self.diagnostic.is_some(){"Diagnóstico hardware en curso"}else{"Sesiones de diagnóstico cerradas"});
             });
         });
         if self.tab==Tab::Acquisition{
