@@ -32,18 +32,20 @@ fn heading(s:impl Into<SharedString>)->Div{div().text_lg().font_weight(FontWeigh
 impl Studio{
     fn new(window:&mut Window,cx:&mut Context<Self>)->Self{
         let mut fields=HashMap::new();
+        let saved=std::fs::read_to_string("lcr-instruments.conf").unwrap_or_default();
+        let saved:HashMap<&str,&str>=saved.lines().filter_map(|s|s.split_once('=')).collect();
         for (key,value) in [("a","10"),("b","8"),("thickness","1"),("fmin","100"),("fmax","1000000"),
             ("density","4"),("tmin","25"),("tmax","150"),("step","2"),("heat","1"),("cool","1"),("hold","10"),
             ("seconds","3"),("name","Muestra_001"),("folder","mediciones"),("voltage","1"),("hp","GPIB0::17::INSTR"),
             ("port","COM3"),("baud","19200"),("parity","even"),("slave","1"),("max_minutes","240"),("max_sweeps","150")]{
-            let entity=cx.new(|cx|InputState::new(window,cx).default_value(value));
+            let entity=cx.new(|cx|InputState::new(window,cx).default_value(if matches!(key,"hp"|"port"|"baud"|"parity"|"slave"){saved.get(key).copied().unwrap_or(value).to_owned()}else{value.to_owned()}));
             cx.observe(&entity,|_,_,cx|cx.notify()).detach();
             fields.insert(key,entity);
         }
         let executor=cx.background_executor().clone();
-        let tick=cx.spawn(async move |this,cx| loop{
+        let tick=cx.spawn_in(window,async move |this,cx| loop{
             executor.timer(Duration::from_millis(100)).await;
-            if this.update(cx,|s,cx|s.poll(cx)).is_err(){break;}
+            if this.update_in(cx,|s,window,cx|s.poll(window,cx)).is_err(){break;}
         });
         Self{fields,shape:Shape::Circle,mode:Mode::Thermal,page:Page::Acquisition,real:false,samples:vec![],
             run_mode:Mode::Thermal,run_real:false,stop:None,receiver:None,status:"Preparado · simulación offline".into(),
@@ -136,7 +138,7 @@ impl Studio{
             let _=tx.send(event);
         });cx.notify();
     }
-    fn poll(&mut self,cx:&mut Context<Self>){
+    fn poll(&mut self,window:&mut Window,cx:&mut Context<Self>){
         // A bounded batch keeps the UI responsive even for fast simulations.
         let mut events=Vec::new();let mut disconnected=false;
         if let Some(rx)=&self.receiver{
@@ -147,8 +149,8 @@ impl Studio{
         for e in events{match e{
             Event::Data(s)=>self.samples.push(s),
             Event::Done(r)=>{self.status=match r{Ok(s)=>{self.output=s.clone();s},Err(e)=>e};self.receiver=None;self.stop=None;},
-            Event::Hp(r)=>{self.status=match r{Ok(s)=>{self.hp_found=true;format!("HP identificado: {s}. Copiar dirección al campo VISA.")},Err(e)=>e};self.receiver=None;self.stop=None;},
-            Event::Novus(r)=>{self.status=match r{Ok(c)=>{self.novus_found=true;format!("N1200 identificado: {} / {} / {:?} / ID {}. Copiar al formulario.",c.port,c.baud,c.parity,c.slave)},Err(e)=>e};self.receiver=None;self.stop=None;}
+            Event::Hp(r)=>{self.status=match r{Ok(s)=>{self.hp_found=true;self.fields["hp"].update(cx,|state,cx|state.set_value(s.clone(),window,cx));format!("HP identificado y configurado: {s}")},Err(e)=>e};self.receiver=None;self.stop=None;},
+            Event::Novus(r)=>{self.status=match r{Ok(c)=>{self.novus_found=true;let parity=match c.parity{Parity::Even=>"even",Parity::None=>"none",Parity::Odd=>"odd"};for (k,v) in [("port",c.port.clone()),("baud",c.baud.to_string()),("parity",parity.to_owned()),("slave",c.slave.to_string())]{self.fields[k].update(cx,|state,cx|state.set_value(v,window,cx));}format!("N1200 identificado y configurado: {} / {} / {:?} / ID {}",c.port,c.baud,c.parity,c.slave)},Err(e)=>e};self.receiver=None;self.stop=None;}
         }}
         if disconnected&&self.receiver.is_some(){self.status="El trabajador terminó sin resultado".into();self.stop=None;self.receiver=None;}
         cx.notify();
@@ -206,6 +208,17 @@ impl Studio{
             .child(self.button("stop","Detener adquisición / búsqueda",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);s.status="Cancelación solicitada; no detiene el horno".into();})));
         div().flex().flex_1().min_h_0().child(config).child(plots)
     }
+    fn save_instruments(&mut self,cx:&mut Context<Self>){
+        if self.stop.is_some(){return;}
+        if let Err(e)=self.serial(cx){self.status=e;return;}
+        let mut text=String::new();
+        for k in ["hp","port","baud","parity","slave"]{
+            let value=self.value(k,cx);
+            if value.contains('\n')||value.contains('\r'){self.status="Configuración inválida".into();return;}
+            text.push_str(&format!("{k}={value}\n"));
+        }
+        self.status=match std::fs::write("lcr-instruments.conf",text){Ok(())=>"Configuración guardada para la próxima sesión".into(),Err(e)=>format!("Error guardando instrumentos: {e}")};
+    }
     fn instruments(&self,cx:&mut Context<Self>)->Div{
         column().flex_1().p_4().child(heading("Configuración de instrumentos"))
             .child(small("Cerrar LabVIEW y NI MAX antes de buscar. No explorar buses en uso."))
@@ -217,6 +230,7 @@ impl Studio{
                 .child(self.field("parity","Paridad: even / none / odd")).child(small("8 bits · 1 stop · solo FC03"))
                 .child(self.button("search-novus","Buscar Novus automáticamente",false,cx,|s,cx|s.search(false,cx)))
                 .child(small(if self.novus_found{"Identificación encontrada; consultar estado inferior"}else{"Sin identificación verificada"})))
+            .child(self.button("save-instruments","Guardar configuración",true,cx,|s,cx|s.save_instruments(cx)))
             .child(self.button("cancel-search","Cancelar operación",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);}))
             .child(small("VISA real solo en Windows. No se configura ni se arranca el horno."))
     }
@@ -254,7 +268,7 @@ fn chart(title:&str,data:&[Sample],thermal:bool,loss:bool)->Div{
     let labels=if valid{format!("X: {:.3} – {:.3} {}     Y: {:.4e} – {:.4e}",xmin,xmax,if thermal{"°C"}else{"log₁₀(Hz)"},ymin,ymax)}else{"Sin datos · iniciar ensayo".into()};
     let graph=canvas(|_,_,_|(),move|bounds,_,window,_|{
         let left=bounds.origin.x+px(10.);let top=bounds.origin.y+px(8.);
-        let w=(bounds.size.width-px(20.)).max(px(1.));let h=(bounds.size.height-px(16.)).max(px(1.));
+        let w=if bounds.size.width>px(21.){bounds.size.width-px(20.)}else{px(1.)};let h=if bounds.size.height>px(17.){bounds.size.height-px(16.)}else{px(1.)};
         for i in 0..=4{
             let y=top+h*(i as f32/4.);
             let mut path=PathBuilder::stroke(px(1.));path.move_to(point(left,y));path.line_to(point(left+w,y));
