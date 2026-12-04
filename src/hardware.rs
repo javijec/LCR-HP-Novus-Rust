@@ -3,7 +3,7 @@ use std::{io::{Read,Write},time::Duration};
 type Result<T>=std::result::Result<T,String>;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Parity{None,Even,Odd}
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub struct SerialConfig{pub port:String,pub baud:u32,pub parity:Parity,pub stop_bits:u8,pub slave:u8}
 pub fn ports()->Result<Vec<String>>{
     serialport::available_ports().map(|p|p.into_iter().map(|x|x.port_name).collect()).map_err(|e|e.to_string())

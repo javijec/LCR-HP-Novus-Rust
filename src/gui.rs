@@ -22,7 +22,7 @@ struct Studio{
     fields:HashMap<&'static str,Entity<InputState>>,shape:Shape,mode:Mode,page:Page,real:bool,
     samples:Vec<Sample>,run_mode:Mode,run_real:bool,stop:Option<Arc<AtomicBool>>,
     receiver:Option<mpsc::Receiver<Event>>,status:String,output:String,
-    hp_found:bool,novus_found:bool,frequency_view:bool,confirm_real:bool,confirm_scan:Option<bool>,_tick:Task<()>,
+    hp_found:Option<String>,novus_found:Option<SerialConfig>,frequency_view:bool,confirm_real:bool,confirm_scan:Option<bool>,_tick:Task<()>,
 }
 impl Drop for Studio{fn drop(&mut self){if let Some(stop)=&self.stop{stop.store(true,Ordering::Relaxed);}}}
 fn column()->Div{div().flex().flex_col().gap_2()}
@@ -43,7 +43,12 @@ impl Studio{
             ("seconds","3"),("name","Muestra_001"),("folder","mediciones"),("voltage","1"),("hp","GPIB0::17::INSTR"),
             ("port","COM3"),("baud","19200"),("parity","even"),("slave","1"),("max_minutes","240"),("max_sweeps","150")]{
             let entity=cx.new(|cx|InputState::new(window,cx).default_value(if matches!(key,"hp"|"port"|"baud"|"parity"|"slave"){saved.get(key).cloned().unwrap_or_else(||value.to_owned())}else{value.to_owned()}));
-            cx.observe(&entity,|s,_,cx|{s.confirm_real=false;s.confirm_scan=None;cx.notify();}).detach();
+            cx.observe(&entity,move|s,_,cx|{
+                s.confirm_real=false;s.confirm_scan=None;
+                if key=="hp"&&!s.hp_verified(cx){s.hp_found=None;}
+                if matches!(key,"port"|"baud"|"parity"|"slave")&&!s.novus_verified(cx){s.novus_found=None;}
+                cx.notify();
+            }).detach();
             fields.insert(key,entity);
         }
         let executor=cx.background_executor().clone();
@@ -53,7 +58,7 @@ impl Studio{
         });
         Self{fields,shape:Shape::Circle,mode:Mode::Thermal,page:Page::Acquisition,real:false,samples:vec![],
             run_mode:Mode::Thermal,run_real:false,stop:None,receiver:None,status:load_status,
-            output:String::new(),hp_found:false,novus_found:false,frequency_view:false,confirm_real:false,confirm_scan:None,_tick:tick}
+            output:String::new(),hp_found:None,novus_found:None,frequency_view:false,confirm_real:false,confirm_scan:None,_tick:tick}
     }
     fn value(&self,k:&str,cx:&App)->String{self.fields[k].read(cx).value().to_string()}
     fn number(&self,k:&str,cx:&App)->Result<f64,String>{
@@ -89,10 +94,18 @@ impl Studio{
         if !(1..=247).contains(&slave){return Err("Dirección Modbus: 1–247".into());}
         Ok(SerialConfig{port:self.value("port",cx),baud:self.integer("baud",cx)?,parity,stop_bits:1,slave:slave as u8})
     }
-    fn worker(&mut self,work:impl FnOnce(Arc<AtomicBool>,mpsc::Sender<Event>)+Send+'static){
+    fn hp_verified(&self,cx:&App)->bool{
+        self.hp_found.as_ref().is_some_and(|resource|resource==&self.value("hp",cx))
+    }
+    fn novus_verified(&self,cx:&App)->bool{
+        self.novus_found.as_ref().zip(self.serial(cx).ok()).is_some_and(|(verified,current)|*verified==current)
+    }
+    fn worker(&mut self,work:impl FnOnce(Arc<AtomicBool>,mpsc::Sender<Event>)+Send+'static)->Result<(),String>{
         let (tx,rx)=mpsc::channel();let stop=Arc::new(AtomicBool::new(false));
-        let flag=stop.clone();self.receiver=Some(rx);self.stop=Some(stop);
-        std::thread::spawn(move||work(flag,tx));
+        let flag=stop.clone();
+        std::thread::Builder::new().name("lcr-worker".into()).spawn(move||work(flag,tx))
+            .map_err(|e|format!("No se pudo iniciar el trabajador: {e}"))?;
+        self.receiver=Some(rx);self.stop=Some(stop);Ok(())
     }
     fn real_config(&self,mut s:Settings,cx:&App)->Result<real::Config,String>{
         let novus=if self.mode==Mode::Thermal{Some(self.serial(cx)?)}else{None};
@@ -106,6 +119,11 @@ impl Studio{
     }
     fn start(&mut self,confirmed:bool,cx:&mut Context<Self>){
         if self.stop.is_some(){return;}
+        if self.real && (!self.hp_verified(cx)||(self.mode==Mode::Thermal&&!self.novus_verified(cx))){
+            self.confirm_real=false;
+            self.status="Verificar las conexiones actuales en Instrumentos antes de iniciar una medición real".into();
+            return;
+        }
         if self.real && !(confirmed && self.confirm_real){
             self.confirm_real=true;
             self.status="Revisar condiciones físicas y confirmar este ensayo real".into();
@@ -118,9 +136,7 @@ impl Studio{
             Ok((s,config))
         })();
         let (s,config)=match result{Ok(v)=>v,Err(e)=>{self.status=e;cx.notify();return;}};
-        self.samples.clear();self.output.clear();self.run_mode=self.mode;self.run_real=self.real;self.frequency_view=false;
-        self.status=if self.real{"Adquisición REAL experimental; horno externo".into()}else{"Simulación en curso · tiempo virtual".into()};
-        self.worker(move|stop,tx|{
+        let started=self.worker(move|stop,tx|{
             let result=if let Some(c)=config{
                 real::run(c,&stop,|r|{
                     let _=tx.send(Event::Data(Sample{f:r.frequency_hz,key:r.requested_hz,t:r.before,epsilon:r.epsilon_real,tan:r.tan_delta,sweep:r.sweep}));
@@ -136,6 +152,13 @@ impl Studio{
             };
             let _=tx.send(Event::Done(result));
         });
+        match started{
+            Ok(())=>{
+                self.samples.clear();self.output.clear();self.run_mode=self.mode;self.run_real=self.real;self.frequency_view=false;
+                self.status=if self.real{"Adquisición REAL experimental; horno externo".into()}else{"Simulación en curso · tiempo virtual".into()};
+            },
+            Err(e)=>self.status=e,
+        }
         cx.notify();
     }
     fn search(&mut self,hp:bool,broad:bool,confirmed:bool,cx:&mut Context<Self>){
@@ -145,14 +168,14 @@ impl Studio{
         let config=if hp{None}else{match self.serial(cx){Ok(c)=>Some(c),Err(e)=>{self.status=e;cx.notify();return;}}};
         let resource=self.value("hp",cx);
         self.status="Buscando instrumento; desconectar otros programas del bus".into();
-        if hp{self.hp_found=false;}else{self.novus_found=false;}
-        self.worker(move|stop,tx|{
+        if hp{self.hp_found=None;}else{self.novus_found=None;}
+        if let Err(e)=self.worker(move|stop,tx|{
             let event=if hp{Event::Hp(if broad{discovery::hp(&stop)}else{lcr_rust::hardware::hp_identify(&resource).map(|_|resource)})}else{
                 let c=config.unwrap();
                 Event::Novus(if broad{discovery::novus(&stop,c)}else{lcr_rust::hardware::N1200Monitor::open(&c).and_then(|mut m|m.sample()).map(|_|c)})
             };
             let _=tx.send(event);
-        });cx.notify();
+        }){self.status=e;}cx.notify();
     }
     fn poll(&mut self,window:&mut Window,cx:&mut Context<Self>){
         // A bounded batch keeps the UI responsive even for fast simulations.
@@ -165,8 +188,8 @@ impl Studio{
         for e in events{match e{
             Event::Data(s)=>self.samples.push(s),
             Event::Done(r)=>{self.status=match r{Ok(s)=>{self.output=s.clone();s},Err(e)=>e};self.receiver=None;self.stop=None;},
-            Event::Hp(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(s)=>{self.hp_found=true;self.fields["hp"].update(cx,|state,cx|state.set_value(s.clone(),window,cx));format!("HP identificado y configurado: {s}")},Err(e)=>e};self.receiver=None;self.stop=None;},
-            Event::Novus(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(c)=>{self.novus_found=true;let parity=match c.parity{Parity::Even=>"even",Parity::None=>"none",Parity::Odd=>"odd"};for (k,v) in [("port",c.port.clone()),("baud",c.baud.to_string()),("parity",parity.to_owned()),("slave",c.slave.to_string())]{self.fields[k].update(cx,|state,cx|state.set_value(v,window,cx));}format!("N1200 identificado y configurado: {} / {} / {:?} / ID {}",c.port,c.baud,c.parity,c.slave)},Err(e)=>e};self.receiver=None;self.stop=None;}
+            Event::Hp(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(s)=>{self.fields["hp"].update(cx,|state,cx|state.set_value(s.clone(),window,cx));self.hp_found=Some(s.clone());format!("HP identificado y configurado: {s}")},Err(e)=>e};self.receiver=None;self.stop=None;},
+            Event::Novus(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(c)=>{let parity=match c.parity{Parity::Even=>"even",Parity::None=>"none",Parity::Odd=>"odd"};for (k,v) in [("port",c.port.clone()),("baud",c.baud.to_string()),("parity",parity.to_owned()),("slave",c.slave.to_string())]{self.fields[k].update(cx,|state,cx|state.set_value(v,window,cx));}self.novus_found=Some(c.clone());format!("N1200 identificado y configurado: {} / {} / {:?} / ID {}",c.port,c.baud,c.parity,c.slave)},Err(e)=>e};self.receiver=None;self.stop=None;}
         }}
         if disconnected&&self.receiver.is_some(){self.status="El trabajador terminó sin resultado".into();self.stop=None;self.receiver=None;}
         cx.notify();
@@ -224,7 +247,7 @@ impl Studio{
             .child(self.button("stop","Detener adquisición / búsqueda",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);s.status="Cancelación solicitada; no detiene el horno".into();})));
         if self.real&&self.confirm_real&&!busy{
             plots=plots.child(card().child(heading("Confirmación de seguridad · ensayo real"))
-                .child(small(format!("HP: {} · Novus: {}",self.value("hp",cx),if self.mode==Mode::Thermal{self.value("port",cx)}else{"no utilizado".into()})))
+                .child(small(format!("HP: {} · Novus: {}",self.value("hp",cx),if self.mode==Mode::Thermal{self.serial(cx).map(|c|format!("{} · {} baud · {:?} · 8/{} · ID {}",c.port,c.baud,c.parity,c.stop_bits,c.slave)).unwrap_or("configuración inválida".into())}else{"no utilizado".into()})))
                 .child(small("Verifiqué la conexión de la muestra, Cp-D/BUS/ASCII, excitación y bias DC seguros, sensor y unidad correctos, protección independiente del horno si se utiliza, y buses libres. Detener adquisición NO detiene el horno."))
                 .child(self.button("confirm-real","Confirmo condiciones e inicio REAL",true,cx,|s,cx|s.start(true,cx)))
                 .child(self.button("cancel-real","Cancelar confirmación",false,cx,|s,_|s.confirm_real=false)));
@@ -244,15 +267,15 @@ impl Studio{
     }
     fn instruments(&self,cx:&mut Context<Self>)->Div{
         column().flex_1().p_4().child(heading("Configuración de instrumentos"))
-            .child(small("Cerrar LabVIEW y NI MAX antes de buscar. No explorar buses en uso."))
+            .child(small("Cerrar LabVIEW y NI MAX antes de buscar. No explorar buses en uso. Verificar las conexiones en cada sesión y después de editar parámetros."))
             .child(card().child(heading("HP 4284A · NI-VISA / GPIB"))
                 .child(self.field("hp","Recurso VISA")).child(self.button("test-hp","Probar recurso seleccionado",false,cx,|s,cx|s.search(true,false,false,cx))).child(self.button("search-hp","Buscar HP automáticamente",false,cx,|s,cx|s.search(true,true,false,cx)))
-                .child(small(if self.hp_found{"Identificación encontrada; consultar estado inferior"}else{"Sin identificación verificada"})))
+                .child(small(if self.hp_verified(cx){"Conexión actual verificada en esta sesión"}else{"Sin identificación verificada"})))
             .child(card().child(heading("Novus N1200 · Modbus RTU"))
                 .child(self.field("port","Puerto serie")).child(row().child(self.field("baud","Baudios").flex_1()).child(self.field("slave","Dirección").flex_1()))
                 .child(self.field("parity","Paridad: even / none / odd")).child(small("8 bits · 1 stop · solo FC03"))
                 .child(self.button("test-novus","Probar puerto y dirección seleccionados",false,cx,|s,cx|s.search(false,false,false,cx))).child(self.button("search-novus","Buscar Novus automáticamente",false,cx,|s,cx|s.search(false,true,false,cx)))
-                .child(small(if self.novus_found{"Identificación encontrada; consultar estado inferior"}else{"Sin identificación verificada"})))
+                .child(small(if self.novus_verified(cx){"Conexión actual verificada en esta sesión"}else{"Sin identificación verificada"})))
             .child(if let Some(hp)=self.confirm_scan{card().child(small("La búsqueda amplia consulta múltiples dispositivos. Confirmá que el bus está libre y que los equipos toleran estas consultas.")).child(self.button("confirm-search","Confirmar búsqueda amplia",true,cx,move|s,cx|s.search(hp,true,true,cx))).child(self.button("cancel-confirm-search","Cancelar",false,cx,|s,_|s.confirm_scan=None))}else{div()})
             .child(self.button("save-instruments","Guardar configuración",true,cx,|s,cx|s.save_instruments(cx)))
             .child(self.button("cancel-search","Cancelar operación",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);}))
