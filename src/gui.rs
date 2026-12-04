@@ -21,7 +21,7 @@ struct Studio{
     fields:HashMap<&'static str,Entity<InputState>>,shape:Shape,mode:Mode,page:Page,real:bool,
     samples:Vec<Sample>,run_mode:Mode,run_real:bool,stop:Option<Arc<AtomicBool>>,
     receiver:Option<mpsc::Receiver<Event>>,status:String,output:String,
-    hp_found:bool,novus_found:bool,frequency_view:bool,_tick:Task<()>,
+    hp_found:bool,novus_found:bool,frequency_view:bool,confirm_real:bool,confirm_scan:Option<bool>,_tick:Task<()>,
 }
 impl Drop for Studio{fn drop(&mut self){if let Some(stop)=&self.stop{stop.store(true,Ordering::Relaxed);}}}
 fn column()->Div{div().flex().flex_col().gap_2()}
@@ -39,7 +39,7 @@ impl Studio{
             ("seconds","3"),("name","Muestra_001"),("folder","mediciones"),("voltage","1"),("hp","GPIB0::17::INSTR"),
             ("port","COM3"),("baud","19200"),("parity","even"),("slave","1"),("max_minutes","240"),("max_sweeps","150")]{
             let entity=cx.new(|cx|InputState::new(window,cx).default_value(if matches!(key,"hp"|"port"|"baud"|"parity"|"slave"){saved.get(key).copied().unwrap_or(value).to_owned()}else{value.to_owned()}));
-            cx.observe(&entity,|_,_,cx|cx.notify()).detach();
+            cx.observe(&entity,|s,_,cx|{s.confirm_real=false;s.confirm_scan=None;cx.notify();}).detach();
             fields.insert(key,entity);
         }
         let executor=cx.background_executor().clone();
@@ -49,7 +49,7 @@ impl Studio{
         });
         Self{fields,shape:Shape::Circle,mode:Mode::Thermal,page:Page::Acquisition,real:false,samples:vec![],
             run_mode:Mode::Thermal,run_real:false,stop:None,receiver:None,status:"Preparado · simulación offline".into(),
-            output:String::new(),hp_found:false,novus_found:false,frequency_view:false,_tick:tick}
+            output:String::new(),hp_found:false,novus_found:false,frequency_view:false,confirm_real:false,confirm_scan:None,_tick:tick}
     }
     fn value(&self,k:&str,cx:&App)->String{self.fields[k].read(cx).value().to_string()}
     fn number(&self,k:&str,cx:&App)->Result<f64,String>{
@@ -77,7 +77,7 @@ impl Studio{
             s.profile.maximum_c=n("tmax")?;s.profile.step_c=n("step")?;
             s.profile.heating_c_min=n("heat")?;s.profile.cooling_c_min=n("cool")?;s.profile.hold_min=n("hold")?;
         }
-        s.plan()?;Ok(s)
+        if !self.real{s.plan()?;}Ok(s)
     }
     fn serial(&self,cx:&App)->Result<SerialConfig,String>{
         let parity=match self.value("parity",cx).trim().to_lowercase().as_str(){"even"|"par"=>Parity::Even,"none"|"ninguna"=>Parity::None,"odd"|"impar"=>Parity::Odd,_=>return Err("Paridad: even, none u odd".into())};
@@ -90,21 +90,27 @@ impl Studio{
         let flag=stop.clone();self.receiver=Some(rx);self.stop=Some(stop);
         std::thread::spawn(move||work(flag,tx));
     }
-    fn start(&mut self,cx:&mut Context<Self>){
+    fn real_config(&self,mut s:Settings,cx:&App)->Result<real::Config,String>{
+        let novus=if self.mode==Mode::Thermal{Some(self.serial(cx)?)}else{None};
+        let profile=s.profile;
+        s.mode=Mode::Frequency;
+        let c=real::Config{settings:s,resource:self.value("hp",cx),novus,
+            temperature_step:profile.step_c,minimum_c:profile.minimum_c,maximum_c:profile.maximum_c,
+            max_sweeps:if self.mode==Mode::Frequency{1}else{self.integer("max_sweeps",cx)? as usize},
+            max_minutes:self.number("max_minutes",cx)?};
+        c.validate()?;Ok(c)
+    }
+    fn start(&mut self,confirmed:bool,cx:&mut Context<Self>){
         if self.stop.is_some(){return;}
+        if self.real && !(confirmed && self.confirm_real){
+            self.confirm_real=true;
+            self.status="Revisar condiciones físicas y confirmar este ensayo real".into();
+            return;
+        }
+        self.confirm_real=false;
         let result=(||->Result<_,String>{
             let s=self.settings(cx)?;
-            let config=if self.real{
-                let novus=if self.mode==Mode::Thermal{Some(self.serial(cx)?)}else{None};
-                let mut real_settings=s.clone();
-                // Real thermal profile is external; validate the spectral grid only.
-                real_settings.mode=Mode::Frequency;
-                let c=real::Config{settings:real_settings,resource:self.value("hp",cx),novus,
-                    temperature_step:s.profile.step_c,minimum_c:s.profile.minimum_c,maximum_c:s.profile.maximum_c,
-                    max_sweeps:if self.mode==Mode::Frequency{1}else{self.integer("max_sweeps",cx)? as usize},
-                    max_minutes:self.number("max_minutes",cx)?};
-                c.validate()?;Some(c)
-            }else{None};
+            let config=if self.real{Some(self.real_config(s.clone(),cx)?)}else{None};
             Ok((s,config))
         })();
         let (s,config)=match result{Ok(v)=>v,Err(e)=>{self.status=e;cx.notify();return;}};
@@ -128,13 +134,19 @@ impl Studio{
         });
         cx.notify();
     }
-    fn search(&mut self,hp:bool,cx:&mut Context<Self>){
+    fn search(&mut self,hp:bool,broad:bool,confirmed:bool,cx:&mut Context<Self>){
         if self.stop.is_some(){return;}
+        if broad && !(confirmed && self.confirm_scan==Some(hp)){self.confirm_scan=Some(hp);self.status="Confirmar que el bus está libre y los dispositivos admiten consultas".into();return;}
+        self.confirm_scan=None;self.confirm_real=false;
         let config=if hp{None}else{match self.serial(cx){Ok(c)=>Some(c),Err(e)=>{self.status=e;cx.notify();return;}}};
+        let resource=self.value("hp",cx);
         self.status="Buscando instrumento; desconectar otros programas del bus".into();
         if hp{self.hp_found=false;}else{self.novus_found=false;}
         self.worker(move|stop,tx|{
-            let event=if hp{Event::Hp(discovery::hp(&stop))}else{Event::Novus(discovery::novus(&stop,config.unwrap()))};
+            let event=if hp{Event::Hp(if broad{discovery::hp(&stop)}else{lcr_rust::hardware::hp_identify(&resource).map(|_|resource)})}else{
+                let c=config.unwrap();
+                Event::Novus(if broad{discovery::novus(&stop,c)}else{lcr_rust::hardware::N1200Monitor::open(&c).and_then(|mut m|m.sample()).map(|_|c)})
+            };
             let _=tx.send(event);
         });cx.notify();
     }
@@ -166,13 +178,13 @@ impl Studio{
         let busy=self.stop.is_some();
         let mut config=column().id("configuration").overflow_y_scroll().w(px(340.)).flex_shrink_0().p_3().bg(rgb(PANEL))
             .child(heading("Preparar ensayo"))
-            .child(row().child(self.button("freq","Solo HP",self.mode==Mode::Frequency,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Frequency;}))
-                .child(self.button("thermal","HP + Novus",self.mode==Mode::Thermal,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Thermal;})))
-            .child(row().child(self.button("simulation","Simulación",!self.real,cx,|s,_|if s.stop.is_none(){s.real=false;}))
-                .child(self.button("real","Real experimental",self.real,cx,|s,_|if s.stop.is_none(){s.real=true;})))
+            .child(row().child(self.button("freq","Solo HP",self.mode==Mode::Frequency,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Frequency;s.confirm_real=false;}))
+                .child(self.button("thermal","HP + Novus",self.mode==Mode::Thermal,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Thermal;s.confirm_real=false;})))
+            .child(row().child(self.button("simulation","Simulación",!self.real,cx,|s,_|if s.stop.is_none(){s.real=false;s.confirm_real=false;}))
+                .child(self.button("real","Real experimental",self.real,cx,|s,_|if s.stop.is_none(){s.real=true;s.confirm_real=false;})))
             .child(heading("Muestra"));
         for (id,label,shape) in [("circle","Circular",Shape::Circle),("square","Cuadrada",Shape::Square),("rect","Rectangular",Shape::Rectangle),("custom","Área personalizada",Shape::Custom)]{
-            config=config.child(self.button(id,label,self.shape==shape,cx,move|s,_|if s.stop.is_none(){s.shape=shape;}));
+            config=config.child(self.button(id,label,self.shape==shape,cx,move|s,_|if s.stop.is_none(){s.shape=shape;s.confirm_real=false;}));
         }
         config=config.child(self.field("a",match self.shape{Shape::Circle=>"Diámetro (mm)",Shape::Square=>"Lado (mm)",Shape::Rectangle=>"Largo (mm)",Shape::Custom=>"Área efectiva (mm²)"}));
         if self.shape==Shape::Rectangle{config=config.child(self.field("b","Ancho (mm)"));}
@@ -187,9 +199,9 @@ impl Studio{
         }
         if self.real{config=config.child(self.field("max_minutes","Duración máxima real (min)")).child(self.field("max_sweeps","Máximo de barridos"));}
         config=config.child(heading("Guardado")).child(self.field("name","Nombre de muestra")).child(self.field("folder","Carpeta de destino"));
-        let estimate=match self.settings(cx).and_then(|s|s.plan()){
+        let estimate=if self.real{match self.settings(cx).and_then(|s|self.real_config(s,cx)){Ok(c)=>{let n=c.validate().unwrap_or_default().len();format!("{n} puntos/barrido · {:.1} min/barrido · hasta {} barridos reales",n as f64*self.number("seconds",cx).unwrap_or(0.).max(0.)/60.,c.max_sweeps)},Err(e)=>e}}else{match self.settings(cx).and_then(|s|s.plan()){
             Ok(p)=>{let secs=self.number("seconds",cx).unwrap_or(0.).max(0.);format!("{} puntos/barrido · {:.1} min/barrido · {} barridos planificados",p.frequencies.len(),p.frequencies.len() as f64*secs/60.,p.points.len())},
-            Err(e)=>e};
+            Err(e)=>e}};
         config=config.child(small(estimate));
         let plot_mode=if self.samples.is_empty(){self.mode}else{self.run_mode};
         let thermal=plot_mode==Mode::Thermal&&!self.frequency_view;
@@ -204,8 +216,15 @@ impl Studio{
             .child(chart("Permitividad relativa ε′",&self.samples,thermal,false))
             .child(chart("Tangente de pérdidas tan δ",&self.samples,thermal,true));
         if thermal{plots=plots.child(small("Curvas por frecuencia solicitada · temperatura real previa a cada lectura · colores repetidos cada 8 series"));}
-        plots=plots.child(row().child(self.button("start",if busy{"Ocupado"}else{"Iniciar ensayo"},!busy,cx,|s,cx|s.start(cx)))
+        plots=plots.child(row().child(self.button("start",if busy{"Ocupado"}else{"Iniciar ensayo"},!busy,cx,|s,cx|s.start(false,cx)))
             .child(self.button("stop","Detener adquisición / búsqueda",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);s.status="Cancelación solicitada; no detiene el horno".into();})));
+        if self.real&&self.confirm_real&&!busy{
+            plots=plots.child(card().child(heading("Confirmación de seguridad · ensayo real"))
+                .child(small(format!("HP: {} · Novus: {}",self.value("hp",cx),if self.mode==Mode::Thermal{self.value("port",cx)}else{"no utilizado".into()})))
+                .child(small("Verifiqué la conexión de la muestra, Cp-D/BUS/ASCII, excitación y bias DC seguros, sensor y unidad correctos, protección independiente del horno si se utiliza, y buses libres. Detener adquisición NO detiene el horno."))
+                .child(self.button("confirm-real","Confirmo condiciones e inicio REAL",true,cx,|s,cx|s.start(true,cx)))
+                .child(self.button("cancel-real","Cancelar confirmación",false,cx,|s,_|s.confirm_real=false)));
+        }
         div().flex().flex_1().min_h_0().child(config).child(plots)
     }
     fn save_instruments(&mut self,cx:&mut Context<Self>){
@@ -223,13 +242,14 @@ impl Studio{
         column().flex_1().p_4().child(heading("Configuración de instrumentos"))
             .child(small("Cerrar LabVIEW y NI MAX antes de buscar. No explorar buses en uso."))
             .child(card().child(heading("HP 4284A · NI-VISA / GPIB"))
-                .child(self.field("hp","Recurso VISA")).child(self.button("search-hp","Buscar HP automáticamente",false,cx,|s,cx|s.search(true,cx)))
+                .child(self.field("hp","Recurso VISA")).child(self.button("test-hp","Probar recurso seleccionado",false,cx,|s,cx|s.search(true,false,false,cx))).child(self.button("search-hp","Buscar HP automáticamente",false,cx,|s,cx|s.search(true,true,false,cx)))
                 .child(small(if self.hp_found{"Identificación encontrada; consultar estado inferior"}else{"Sin identificación verificada"})))
             .child(card().child(heading("Novus N1200 · Modbus RTU"))
                 .child(self.field("port","Puerto serie")).child(row().child(self.field("baud","Baudios").flex_1()).child(self.field("slave","Dirección").flex_1()))
                 .child(self.field("parity","Paridad: even / none / odd")).child(small("8 bits · 1 stop · solo FC03"))
-                .child(self.button("search-novus","Buscar Novus automáticamente",false,cx,|s,cx|s.search(false,cx)))
+                .child(self.button("test-novus","Probar puerto y dirección seleccionados",false,cx,|s,cx|s.search(false,false,false,cx))).child(self.button("search-novus","Buscar Novus automáticamente",false,cx,|s,cx|s.search(false,true,false,cx)))
                 .child(small(if self.novus_found{"Identificación encontrada; consultar estado inferior"}else{"Sin identificación verificada"})))
+            .child(if let Some(hp)=self.confirm_scan{card().child(small("La búsqueda amplia consulta múltiples dispositivos. Confirmá que el bus está libre y que los equipos toleran estas consultas.")).child(self.button("confirm-search","Confirmar búsqueda amplia",true,cx,move|s,cx|s.search(hp,true,true,cx))).child(self.button("cancel-confirm-search","Cancelar",false,cx,|s,_|s.confirm_scan=None))}else{div()})
             .child(self.button("save-instruments","Guardar configuración",true,cx,|s,cx|s.save_instruments(cx)))
             .child(self.button("cancel-search","Cancelar operación",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);}))
             .child(small("VISA real solo en Windows. No se configura ni se arranca el horno."))
@@ -247,9 +267,9 @@ impl Render for Studio{
         };
         column().size_full().bg(rgb(BG)).text_color(rgb(TEXT)).gap_0()
             .child(row().p_3().bg(rgb(PANEL)).child(heading("LCR Studio")).child(div().flex_1())
-                .child(self.button("nav-acq","Adquisición",self.page==Page::Acquisition,cx,|s,_|s.page=Page::Acquisition))
-                .child(self.button("nav-inst","Instrumentos",self.page==Page::Instruments,cx,|s,_|s.page=Page::Instruments))
-                .child(self.button("nav-results","Resultados",self.page==Page::Results,cx,|s,_|s.page=Page::Results)))
+                .child(self.button("nav-acq","Adquisición",self.page==Page::Acquisition,cx,|s,_|{s.page=Page::Acquisition;s.confirm_real=false;s.confirm_scan=None;}))
+                .child(self.button("nav-inst","Instrumentos",self.page==Page::Instruments,cx,|s,_|{s.page=Page::Instruments;s.confirm_real=false;s.confirm_scan=None;}))
+                .child(self.button("nav-results","Resultados",self.page==Page::Results,cx,|s,_|{s.page=Page::Results;s.confirm_real=false;s.confirm_scan=None;})))
             .child(page).child(div().p_2().bg(rgb(PANEL)).text_sm().child(self.status.clone()))
     }
 }
@@ -288,13 +308,17 @@ fn chart(title:&str,data:&[Sample],thermal:bool,loss:bool)->Div{
     card().flex_1().min_h(px(150.)).child(heading(title.to_owned())).child(small(if thermal{"Temperatura (°C)"}else{"Frecuencia · escala logarítmica"})).child(graph).child(small(labels))
 }
 pub fn launch()->Result<(),String>{
-    Application::new().run(|cx|{
+    let launch_error=Arc::new(std::sync::Mutex::new(None::<String>));
+    let error=launch_error.clone();
+    Application::new().run(move|cx|{
         gpui_component::init(cx);
         let bounds=Bounds::centered(None,size(px(1280.),px(850.)),cx);
         match cx.open_window(WindowOptions{window_bounds:Some(WindowBounds::Windowed(bounds)),..Default::default()},|window,cx|{
             window.set_window_title("LCR Studio");
             let view=cx.new(|cx|Studio::new(window,cx));
             cx.new(|cx|Root::new(view,window,cx))
-        }){Ok(_)=>cx.activate(true),Err(e)=>{eprintln!("No se pudo abrir GPUI: {e}");cx.quit();}}
-    });Ok(())
+        }){Ok(_)=>cx.activate(true),Err(e)=>{*error.lock().unwrap()=Some(format!("No se pudo abrir GPUI: {e}"));cx.quit();}}
+    });
+    let result=launch_error.lock().unwrap().take();
+    result.map_or(Ok(()),Err)
 }

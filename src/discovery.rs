@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool,Ordering};
 pub fn hp(stop:&AtomicBool)->Result<String,String>{
     for resource in hardware::hp_resources()? {
         if stop.load(Ordering::Relaxed){return Err("Búsqueda cancelada".into());}
-        if hardware::hp_identify(&resource).is_ok(){return Ok(resource);}
+        if hardware::hp_identify(&resource).is_ok(){if stop.load(Ordering::Relaxed){return Err("Búsqueda cancelada".into());}return Ok(resource);}
     }
     Err("No se encontró HP 4284A entre los recursos VISA GPIB".into())
 }
@@ -22,7 +22,7 @@ pub fn novus(stop:&AtomicBool,preferred:SerialConfig)->Result<SerialConfig,Strin
     for c in candidates{
         if stop.load(Ordering::Relaxed){return Err("Búsqueda cancelada".into());}
         if let Ok(mut monitor)=N1200Monitor::open(&c){
-            if monitor.sample().is_ok(){return Ok(c);}
+            if monitor.sample().is_ok(){if stop.load(Ordering::Relaxed){return Err("Búsqueda cancelada".into());}return Ok(c);}
         }
     }
     Err("N1200 no encontrado con las combinaciones probadas. Revisar puerto, dirección y velocidad manualmente.".into())

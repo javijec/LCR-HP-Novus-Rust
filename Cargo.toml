@@ -14,3 +14,7 @@ serialport = { version = "=4.7.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 libloading = "=0.8.9"
+
+# GPUI 0.2.2 -> xattr 0.2.3 still uses Linux ENOATTR (removed in libc 0.2.190).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.189"
