@@ -203,6 +203,33 @@ mod visa{
             Ok(HpReading{id:self.id.clone(),frequency_hz,voltage_v,capacitance_f:value.capacitance_f,tan_delta:value.tan_delta,raw})
         }
     }
+    pub fn resources()->Result<Vec<String>>{
+        type Find=unsafe extern "system" fn(u32,*const c_char,*mut u32,*mut u32,*mut c_char)->i32;
+        type Next=unsafe extern "system" fn(u32,*mut c_char)->i32;
+        let names=if cfg!(target_pointer_width="64"){["visa64.dll","visa32.dll"]}else{["visa32.dll","visa32.dll"]};
+        let lib=names.iter().find_map(|name|unsafe{Library::load_with_flags(*name,LOAD_LIBRARY_SEARCH_SYSTEM32).ok()}).ok_or("NI-VISA no encontrado")?;
+        unsafe{
+            let open:OpenRm=*lib.get(b"viOpenDefaultRM\0").map_err(|e|e.to_string())?;
+            let close:Close=*lib.get(b"viClose\0").map_err(|e|e.to_string())?;
+            let find:Find=*lib.get(b"viFindRsrc\0").map_err(|e|e.to_string())?;
+            let next:Next=*lib.get(b"viFindNext\0").map_err(|e|e.to_string())?;
+            struct Guard(u32,Close);
+            impl Drop for Guard{fn drop(&mut self){if self.0!=0{unsafe{(self.1)(self.0);}}}}
+            let mut rm=Guard(0,close);check(open(&mut rm.0),"viOpenDefaultRM")?;
+            let mut list=Guard(0,close);let mut count=0;let mut desc=[0 as c_char;256];
+            let query=CString::new("GPIB?*INSTR").unwrap();
+            let code=find(rm.0,query.as_ptr(),&mut list.0,&mut count,desc.as_mut_ptr());
+            if code as u32==0xbfff0011{return Ok(vec![]);}
+            check(code,"viFindRsrc")?;
+            let mut found=Vec::new();
+            for i in 0..count.min(256){
+                if i>0{desc.fill(0);check(next(list.0,desc.as_mut_ptr()),"viFindNext")?;}
+                let bytes:Vec<u8>=desc.iter().take_while(|&&v|v!=0).map(|&v|v as u8).collect();
+                if let Ok(s)=String::from_utf8(bytes){found.push(s);}
+            }
+            Ok(found)
+        }
+    }
     pub fn identify(resource:&str)->Result<String>{Session::open(resource)?.identify()}
     pub fn measure(resource:&str)->Result<HpReading>{
         let mut s=Session::open(resource)?;let id=s.identify()?;
@@ -267,4 +294,9 @@ pub fn read_program(c:&SerialConfig,slot:u16)->Result<ProgramRaw>{
     let setpoints=read_many(p,s,500+10*i,10)?.into_iter().map(|v|v as i16).collect();
     let events=read_many(p,s,100+9*i,9)?;
     Ok(ProgramRaw{slot,time_base,dppo,unit,tolerance,link,times,setpoints,events})
+}
+
+pub fn hp_resources()->Result<Vec<String>>{
+    #[cfg(windows)]{visa::resources()}
+    #[cfg(not(windows))]{Err("Enumeración VISA disponible solo en Windows".into())}
 }

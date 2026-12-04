@@ -1,3 +1,11 @@
+# LCR Studio — migración GPUI (1.0.0-rc.2)
+
+Rama de desarrollo. Sustituye eframe/egui por GPUI 0.2.2 + gpui-component 0.4.2. Conserva CLI, motores científicos y adquisición experimental. Ejecutar `cargo run --release` o `cargo test --no-default-features`. Compilación y uso físico pendientes de validación. No controla el horno: detener adquisición no detiene calefacción.
+
+La nueva vista incluye dos modos, cuatro geometrías, perfil térmico simple, intervalos por década, estimación, carpeta de muestra, gráficas en vivo y pantalla de instrumentos. Detección HP por enumeración VISA GPIB y consulta ID; Novus por lectura FC03 con combinaciones frecuentes y dirección configurable. En este primer commit las detecciones informan valores para copiar al formulario; la persistencia, autocompletado, editor multisegmento e historial completo siguen pendientes. Cerrar otros programas antes de detectar. No operar sin supervisión.
+
+## Documentación histórica de rc.1 (interfaz anterior)
+
 # LCR Studio — 1.0.0-rc.1
 Prototipo offline; no es aún un reemplazo del sistema de laboratorio. GUI nativa con eframe/egui; núcleo offline sin dependencias externas.
 La versión candidata incorpora adquisición real experimental separada del modo simulado; el control del horno continúa local.

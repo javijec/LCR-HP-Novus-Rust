@@ -12,3 +12,5 @@ pub mod hardware;
 
 pub mod recipe;
 pub mod real;
+
+pub mod discovery;
