@@ -3,6 +3,7 @@ use gpui::*;
 use gpui_component::{input::{Input,InputState},Root};
 use lcr_rust::{acquisition::{self,Mode,Settings},dielectric::Geometry,hardware::{SerialConfig,Parity},real,discovery};
 use std::{collections::{BTreeMap,HashMap},path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
+actions!(studio, [NextControl, PreviousControl]);
 const BG:u32=0x141a23;
 const PANEL:u32=0x202936;
 const TEXT:u32=0xe6edf5;
@@ -32,13 +33,16 @@ fn heading(s:impl Into<SharedString>)->Div{div().text_lg().font_weight(FontWeigh
 impl Studio{
     fn new(window:&mut Window,cx:&mut Context<Self>)->Self{
         let mut fields=HashMap::new();
-        let saved=std::fs::read_to_string("lcr-instruments.conf").unwrap_or_default();
-        let saved:HashMap<&str,&str>=saved.lines().filter_map(|s|s.split_once('=')).collect();
+        let (saved,load_status)=match lcr_rust::connection_config::load(std::path::Path::new("lcr-instruments.conf")){
+            Ok(Some(values))=>(values,"Configuración cargada · confirmar instrumentos antes de medir".into()),
+            Ok(None)=>(HashMap::new(),"Preparado · simulación offline".into()),
+            Err(e)=>(HashMap::new(),format!("Configuración no cargada: {e}. Revisar instrumentos antes de medir"))
+        };
         for (key,value) in [("a","10"),("b","8"),("thickness","1"),("fmin","100"),("fmax","1000000"),
             ("density","4"),("tmin","25"),("tmax","150"),("step","2"),("heat","1"),("cool","1"),("hold","10"),
             ("seconds","3"),("name","Muestra_001"),("folder","mediciones"),("voltage","1"),("hp","GPIB0::17::INSTR"),
             ("port","COM3"),("baud","19200"),("parity","even"),("slave","1"),("max_minutes","240"),("max_sweeps","150")]{
-            let entity=cx.new(|cx|InputState::new(window,cx).default_value(if matches!(key,"hp"|"port"|"baud"|"parity"|"slave"){saved.get(key).copied().unwrap_or(value).to_owned()}else{value.to_owned()}));
+            let entity=cx.new(|cx|InputState::new(window,cx).default_value(if matches!(key,"hp"|"port"|"baud"|"parity"|"slave"){saved.get(key).cloned().unwrap_or_else(||value.to_owned())}else{value.to_owned()}));
             cx.observe(&entity,|s,_,cx|{s.confirm_real=false;s.confirm_scan=None;cx.notify();}).detach();
             fields.insert(key,entity);
         }
@@ -48,7 +52,7 @@ impl Studio{
             if this.update_in(cx,|s,window,cx|s.poll(window,cx)).is_err(){break;}
         });
         Self{fields,shape:Shape::Circle,mode:Mode::Thermal,page:Page::Acquisition,real:false,samples:vec![],
-            run_mode:Mode::Thermal,run_real:false,stop:None,receiver:None,status:"Preparado · simulación offline".into(),
+            run_mode:Mode::Thermal,run_real:false,stop:None,receiver:None,status:load_status,
             output:String::new(),hp_found:false,novus_found:false,frequency_view:false,confirm_real:false,confirm_scan:None,_tick:tick}
     }
     fn value(&self,k:&str,cx:&App)->String{self.fields[k].read(cx).value().to_string()}
@@ -161,8 +165,8 @@ impl Studio{
         for e in events{match e{
             Event::Data(s)=>self.samples.push(s),
             Event::Done(r)=>{self.status=match r{Ok(s)=>{self.output=s.clone();s},Err(e)=>e};self.receiver=None;self.stop=None;},
-            Event::Hp(r)=>{self.status=match r{Ok(s)=>{self.hp_found=true;self.fields["hp"].update(cx,|state,cx|state.set_value(s.clone(),window,cx));format!("HP identificado y configurado: {s}")},Err(e)=>e};self.receiver=None;self.stop=None;},
-            Event::Novus(r)=>{self.status=match r{Ok(c)=>{self.novus_found=true;let parity=match c.parity{Parity::Even=>"even",Parity::None=>"none",Parity::Odd=>"odd"};for (k,v) in [("port",c.port.clone()),("baud",c.baud.to_string()),("parity",parity.to_owned()),("slave",c.slave.to_string())]{self.fields[k].update(cx,|state,cx|state.set_value(v,window,cx));}format!("N1200 identificado y configurado: {} / {} / {:?} / ID {}",c.port,c.baud,c.parity,c.slave)},Err(e)=>e};self.receiver=None;self.stop=None;}
+            Event::Hp(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(s)=>{self.hp_found=true;self.fields["hp"].update(cx,|state,cx|state.set_value(s.clone(),window,cx));format!("HP identificado y configurado: {s}")},Err(e)=>e};self.receiver=None;self.stop=None;},
+            Event::Novus(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(c)=>{self.novus_found=true;let parity=match c.parity{Parity::Even=>"even",Parity::None=>"none",Parity::Odd=>"odd"};for (k,v) in [("port",c.port.clone()),("baud",c.baud.to_string()),("parity",parity.to_owned()),("slave",c.slave.to_string())]{self.fields[k].update(cx,|state,cx|state.set_value(v,window,cx));}format!("N1200 identificado y configurado: {} / {} / {:?} / ID {}",c.port,c.baud,c.parity,c.slave)},Err(e)=>e};self.receiver=None;self.stop=None;}
         }}
         if disconnected&&self.receiver.is_some(){self.status="El trabajador terminó sin resultado".into();self.stop=None;self.receiver=None;}
         cx.notify();
@@ -171,7 +175,7 @@ impl Studio{
         column().gap_1().child(small(label.to_owned())).child(Input::new(&self.fields[key]))
     }
     fn button(&self,id:&'static str,label:&str,active:bool,cx:&mut Context<Self>,action:impl Fn(&mut Self,&mut Context<Self>)+'static)->Stateful<Div>{
-        div().id(id).px_3().py_2().rounded_md().bg(rgb(if active{ACCENT}else{0x344154}))
+        div().id(id).tab_index(0).focus(|style|style.border_2().border_color(rgb(0x5eead4))).px_3().py_2().rounded_md().bg(rgb(if active{ACCENT}else{0x344154}))
             .cursor_pointer().child(label.to_owned()).on_click(cx.listener(move|s,_,_,cx|{action(s,cx);cx.notify();}))
     }
     fn acquisition(&self,cx:&mut Context<Self>)->Div{
@@ -236,7 +240,7 @@ impl Studio{
             if value.contains('\n')||value.contains('\r'){self.status="Configuración inválida".into();return;}
             text.push_str(&format!("{k}={value}\n"));
         }
-        self.status=match std::fs::write("lcr-instruments.conf",text){Ok(())=>"Configuración guardada para la próxima sesión".into(),Err(e)=>format!("Error guardando instrumentos: {e}")};
+        self.status=match lcr_rust::connection_config::save(std::path::Path::new("lcr-instruments.conf"),&text){Ok(())=>"Configuración guardada para la próxima sesión".into(),Err(e)=>format!("Error guardando instrumentos: {e}")};
     }
     fn instruments(&self,cx:&mut Context<Self>)->Div{
         column().flex_1().p_4().child(heading("Configuración de instrumentos"))
@@ -265,7 +269,9 @@ impl Render for Studio{
                 .child(chart("Permitividad relativa ε′",&self.samples,self.run_mode==Mode::Thermal,false))
                 .child(chart("Tangente de pérdidas tan δ",&self.samples,self.run_mode==Mode::Thermal,true)),
         };
-        column().size_full().bg(rgb(BG)).text_color(rgb(TEXT)).gap_0()
+        column().id("studio-root").on_action(cx.listener(|_,_:&NextControl,window,_|window.focus_next()))
+            .on_action(cx.listener(|_,_:&PreviousControl,window,_|window.focus_prev()))
+            .size_full().bg(rgb(BG)).text_color(rgb(TEXT)).gap_0()
             .child(row().p_3().bg(rgb(PANEL)).child(heading("LCR Studio")).child(div().flex_1())
                 .child(self.button("nav-acq","Adquisición",self.page==Page::Acquisition,cx,|s,_|{s.page=Page::Acquisition;s.confirm_real=false;s.confirm_scan=None;}))
                 .child(self.button("nav-inst","Instrumentos",self.page==Page::Instruments,cx,|s,_|{s.page=Page::Instruments;s.confirm_real=false;s.confirm_scan=None;}))
@@ -312,6 +318,7 @@ pub fn launch()->Result<(),String>{
     let error=launch_error.clone();
     Application::new().run(move|cx|{
         gpui_component::init(cx);
+        cx.bind_keys([KeyBinding::new("tab",NextControl,None),KeyBinding::new("shift-tab",PreviousControl,None)]);
         let bounds=Bounds::centered(None,size(px(1280.),px(850.)),cx);
         match cx.open_window(WindowOptions{window_bounds:Some(WindowBounds::Windowed(bounds)),..Default::default()},|window,cx|{
             window.set_window_title("LCR Studio");

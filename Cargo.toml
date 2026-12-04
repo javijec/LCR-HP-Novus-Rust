@@ -10,6 +10,7 @@ gui = ["dep:gpui", "dep:gpui-component"]
 [dependencies]
 gpui = { version = "=0.2.2", optional = true }
 gpui-component = { version = "=0.4.2", optional = true }
+tempfile = "3"
 serialport = { version = "=4.7.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
