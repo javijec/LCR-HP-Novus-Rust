@@ -8,7 +8,9 @@ pub struct Data{pub sweep:usize,pub elapsed_s:f64,pub requested_hz:f64,pub frequ
 #[derive(Debug)]pub struct Outcome{pub path:PathBuf,pub rows:usize,pub stopped:bool}
 impl Config{
     pub fn validate(&self)->Result<Vec<f64>,String>{
-        let plan=self.settings.plan()?;
+        // Hardware runs are bounded by max_sweeps, not the simulated thermal cycle.
+        let mut spectral=self.settings.clone();spectral.mode=crate::acquisition::Mode::Frequency;
+        let plan=spectral.plan()?;
         if !(0.005..=2.).contains(&self.settings.voltage)||self.resource.trim().is_empty(){return Err("VISA o límite de excitación inválidos (5 mV–2 V)".into());}
         if self.max_sweeps==0||self.max_sweeps>10000||plan.frequencies.len().checked_mul(self.max_sweeps).map_or(true,|n|n>100000){return Err("Límite de barridos/registros inválido".into());}
         if !self.max_minutes.is_finite()||!(0.1..=1440.).contains(&self.max_minutes){return Err("Duración máxima: 0,1–1440 min".into());}
@@ -75,5 +77,12 @@ pub fn run(c:Config,stop:&AtomicBool,mut emit:impl FnMut(Data))->Result<Outcome,
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn real_thermal_ignores_virtual_cycle_limit(){
+        let mut settings=Settings::default();settings.profile.maximum_c=500.;settings.profile.step_c=2.;settings.per_decade=100;
+        assert!(settings.plan().is_err());
+        let c=Config{settings,resource:"GPIB0::17::INSTR".into(),novus:Some(SerialConfig{port:"COM3".into(),baud:19200,parity:crate::hardware::Parity::Even,stop_bits:1,slave:1}),temperature_step:2.,minimum_c:25.,maximum_c:500.,max_sweeps:150,max_minutes:240.};
+        assert_eq!(c.validate().unwrap().len(),401);
+        let mut excessive=c;excessive.max_sweeps=250;assert!(excessive.validate().is_err());
+    }
     #[test]fn validates(){let mut c=Config{settings:Settings::default(),resource:"GPIB0::17::INSTR".into(),novus:None,temperature_step:1.,minimum_c:20.,maximum_c:500.,max_sweeps:1,max_minutes:10.};assert!(c.validate().is_ok());c.settings.voltage=3.;assert!(c.validate().is_err());}
 }

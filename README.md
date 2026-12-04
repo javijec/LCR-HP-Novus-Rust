@@ -1,3 +1,15 @@
+# LCR Studio — migración GPUI (1.0.0-rc.2)
+
+Rama de desarrollo. Sustituye eframe/egui por GPUI 0.2.2 + gpui-component 0.4.2. Conserva CLI, motores científicos y adquisición experimental. Ejecutar `cargo run --release` o `cargo test --no-default-features`. Compilación y uso físico pendientes de validación. No controla el horno: detener adquisición no detiene calefacción.
+
+La nueva vista incluye dos modos, cuatro geometrías, perfil térmico simple, intervalos por década, estimación, carpeta de muestra, gráficas en vivo y pantalla de instrumentos. Detección HP por enumeración VISA GPIB y consulta ID; Novus por lectura FC03 con combinaciones frecuentes y dirección configurable. Las detecciones completan automáticamente los campos; Guardar configuración persiste los parámetros en lcr-instruments.conf (directorio de ejecución). El editor multisegmento e historial completo siguen pendientes. Cerrar otros programas antes de detectar. La búsqueda amplia requiere confirmación y también se puede probar solo el recurso seleccionado. Cada adquisición real requiere una confirmación de seguridad independiente y verificar las conexiones seleccionadas en cada sesión, incluso tras cargar una configuración guardada. Editar los parámetros invalida la verificación. El archivo de conexiones se valida íntegramente y reemplaza de forma atómica; errores de lectura se muestran al operador. No operar sin supervisión.
+
+## Dashboard de adquisición
+
+Configuración compacta superior, indicadores de temperatura/frecuencia/permitividad/pérdidas, gráficos con ejes y leyenda, panel de estimación e instrumentos, acciones y registro de estados. En Windows se dibuja una barra propia con zonas de control de ventana GPUI (minimizar, maximizar/restaurar, cerrar y arrastrar); en otros sistemas se conserva la configuración de título del sistema. Los estados de conexión indican verificación, no conexión persistente. El tiempo mostrado es tiempo de ejecución, no tiempo térmico simulado. No se ofrece pausa ni mapa T-f hasta implementar sus semánticas y validarlos. La apariencia, controles y escalado DPI requieren prueba local.
+
+## Documentación histórica de rc.1 (interfaz anterior)
+
 # LCR Studio — 1.0.0-rc.1
 Prototipo offline; no es aún un reemplazo del sistema de laboratorio. GUI nativa con eframe/egui; núcleo offline sin dependencias externas.
 La versión candidata incorpora adquisición real experimental separada del modo simulado; el control del horno continúa local.
