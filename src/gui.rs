@@ -2,13 +2,15 @@
 use gpui::*;
 use gpui_component::{input::{Input,InputState},Root};
 use lcr_rust::{acquisition::{self,Mode,Settings},dielectric::Geometry,hardware::{SerialConfig,Parity},real,discovery};
-use std::{collections::{BTreeMap,HashMap},path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
+use std::{collections::{BTreeMap,HashMap},path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant}};
 actions!(studio, [NextControl, PreviousControl]);
-const BG:u32=0x141a23;
-const PANEL:u32=0x202936;
+const BG:u32=0x101924;
+const PANEL:u32=0x192737;
+const BORDER:u32=0x34495d;
 const TEXT:u32=0xe6edf5;
-const MUTED:u32=0xa3b2c5;
-const ACCENT:u32=0x126e68;
+const MUTED:u32=0x9db1c6;
+const ACCENT:u32=0x116f70;
+const CYAN:u32=0x62ded9;
 const COLORS:[u32;8]=[0x38bdf8,0xfbbf24,0xc084fc,0x2dd4bf,0xfb7185,0x818cf8,0xa3e635,0xf97316];
 
 #[derive(Clone,Copy,PartialEq)]
@@ -22,14 +24,18 @@ struct Studio{
     fields:HashMap<&'static str,Entity<InputState>>,shape:Shape,mode:Mode,page:Page,real:bool,
     samples:Vec<Sample>,run_mode:Mode,run_real:bool,stop:Option<Arc<AtomicBool>>,
     receiver:Option<mpsc::Receiver<Event>>,status:String,output:String,
+    run_started:Option<Instant>,run_elapsed:Duration,run_target:Option<usize>,events:Vec<String>,
     hp_found:Option<String>,novus_found:Option<SerialConfig>,frequency_view:bool,confirm_real:bool,confirm_scan:Option<bool>,_tick:Task<()>,
 }
 impl Drop for Studio{fn drop(&mut self){if let Some(stop)=&self.stop{stop.store(true,Ordering::Relaxed);}}}
 fn column()->Div{div().flex().flex_col().gap_2()}
 fn row()->Div{div().flex().items_center().gap_2()}
-fn card()->Div{column().p_3().rounded_md().bg(rgb(PANEL))}
+fn card()->Div{column().p_2().rounded_md().border_1().border_color(rgb(BORDER)).bg(rgb(PANEL))}
 fn small(s:impl Into<SharedString>)->Div{div().text_sm().text_color(rgb(MUTED)).child(s.into())}
-fn heading(s:impl Into<SharedString>)->Div{div().text_lg().font_weight(FontWeight::SEMIBOLD).child(s.into())}
+fn heading(s:impl Into<SharedString>)->Div{div().text_base().font_weight(FontWeight::SEMIBOLD).child(s.into())}
+fn metric(label:&str,value:String,color:u32)->Div{card().flex_1().min_w_0().gap_1().child(small(label.to_owned())).child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(value))}
+fn section(label:&str)->Div{column().gap_1().flex_1().min_w_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(CYAN)).child(label.to_owned()))}
+fn duration_label(seconds:u64)->String{format!("{:02}:{:02}:{:02}",seconds/3600,(seconds/60)%60,seconds%60)}
 impl Studio{
     fn new(window:&mut Window,cx:&mut Context<Self>)->Self{
         let mut fields=HashMap::new();
@@ -57,8 +63,8 @@ impl Studio{
             if this.update_in(cx,|s,window,cx|s.poll(window,cx)).is_err(){break;}
         });
         Self{fields,shape:Shape::Circle,mode:Mode::Thermal,page:Page::Acquisition,real:false,samples:vec![],
-            run_mode:Mode::Thermal,run_real:false,stop:None,receiver:None,status:load_status,
-            output:String::new(),hp_found:None,novus_found:None,frequency_view:false,confirm_real:false,confirm_scan:None,_tick:tick}
+            run_mode:Mode::Thermal,run_real:false,stop:None,receiver:None,status:load_status.clone(),
+            run_started:None,run_elapsed:Duration::ZERO,run_target:None,events:vec![load_status],output:String::new(),hp_found:None,novus_found:None,frequency_view:false,confirm_real:false,confirm_scan:None,_tick:tick}
     }
     fn value(&self,k:&str,cx:&App)->String{self.fields[k].read(cx).value().to_string()}
     fn number(&self,k:&str,cx:&App)->Result<f64,String>{
@@ -136,6 +142,7 @@ impl Studio{
             Ok((s,config))
         })();
         let (s,config)=match result{Ok(v)=>v,Err(e)=>{self.status=e;cx.notify();return;}};
+        let run_target=if self.real&&self.mode==Mode::Thermal{None}else if let Some(c)=&config{c.validate().ok().map(|f|f.len())}else{s.plan().ok().map(|p|p.points.len()*p.frequencies.len())};
         let started=self.worker(move|stop,tx|{
             let result=if let Some(c)=config{
                 real::run(c,&stop,|r|{
@@ -155,6 +162,7 @@ impl Studio{
         match started{
             Ok(())=>{
                 self.samples.clear();self.output.clear();self.run_mode=self.mode;self.run_real=self.real;self.frequency_view=false;
+                self.run_started=Some(Instant::now());self.run_elapsed=Duration::ZERO;self.run_target=run_target;
                 self.status=if self.real{"Adquisición REAL experimental; horno externo".into()}else{"Simulación en curso · tiempo virtual".into()};
             },
             Err(e)=>self.status=e,
@@ -184,75 +192,108 @@ impl Studio{
             for _ in 0..4096{match rx.try_recv(){Ok(e)=>events.push(e),Err(mpsc::TryRecvError::Empty)=>break,
                 Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break;}}}
         }
-        if events.is_empty()&&!disconnected{return;}
+        if events.is_empty()&&!disconnected{if let Some(t)=self.run_started{let elapsed=t.elapsed();if elapsed.as_secs()!=self.run_elapsed.as_secs(){self.run_elapsed=elapsed;cx.notify();}}return;}
         for e in events{match e{
             Event::Data(s)=>self.samples.push(s),
-            Event::Done(r)=>{self.status=match r{Ok(s)=>{self.output=s.clone();s},Err(e)=>e};self.receiver=None;self.stop=None;},
+            Event::Done(r)=>{if let Some(t)=self.run_started.take(){self.run_elapsed=t.elapsed();}self.status=match r{Ok(s)=>{self.output=s.clone();s},Err(e)=>e};self.receiver=None;self.stop=None;},
             Event::Hp(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(s)=>{self.fields["hp"].update(cx,|state,cx|state.set_value(s.clone(),window,cx));self.hp_found=Some(s.clone());format!("HP identificado y configurado: {s}")},Err(e)=>e};self.receiver=None;self.stop=None;},
             Event::Novus(r)=>{let r=if self.stop.as_ref().is_some_and(|s|s.load(Ordering::Relaxed)){Err("Búsqueda cancelada".into())}else{r};self.status=match r{Ok(c)=>{let parity=match c.parity{Parity::Even=>"even",Parity::None=>"none",Parity::Odd=>"odd"};for (k,v) in [("port",c.port.clone()),("baud",c.baud.to_string()),("parity",parity.to_owned()),("slave",c.slave.to_string())]{self.fields[k].update(cx,|state,cx|state.set_value(v,window,cx));}self.novus_found=Some(c.clone());format!("N1200 identificado y configurado: {} / {} / {:?} / ID {}",c.port,c.baud,c.parity,c.slave)},Err(e)=>e};self.receiver=None;self.stop=None;}
         }}
-        if disconnected&&self.receiver.is_some(){self.status="El trabajador terminó sin resultado".into();self.stop=None;self.receiver=None;}
-        cx.notify();
+        if disconnected&&self.receiver.is_some(){if let Some(t)=self.run_started.take(){self.run_elapsed=t.elapsed();}self.status="El trabajador terminó sin resultado".into();self.stop=None;self.receiver=None;}
+        self.record_status();cx.notify();
+    }
+    fn record_status(&mut self){
+        if self.events.last()!=Some(&self.status){self.events.push(self.status.clone());if self.events.len()>100{self.events.remove(0);}}
     }
     fn field(&self,key:&str,label:&str)->Div{
-        column().gap_1().child(small(label.to_owned())).child(Input::new(&self.fields[key]))
+        column().gap_1().min_w_0().flex_1().child(small(label.to_owned())).child(Input::new(&self.fields[key]))
     }
     fn button(&self,id:&'static str,label:&str,active:bool,cx:&mut Context<Self>,action:impl Fn(&mut Self,&mut Context<Self>)+'static)->Stateful<Div>{
-        div().id(id).tab_index(0).focus(|style|style.border_2().border_color(rgb(0x5eead4))).px_3().py_2().rounded_md().bg(rgb(if active{ACCENT}else{0x344154}))
-            .cursor_pointer().child(label.to_owned()).on_click(cx.listener(move|s,_,_,cx|{action(s,cx);cx.notify();}))
+        div().id(id).tab_index(0).focus(|style|style.border_color(rgb(CYAN))).px_2().py_1().rounded_md().border_1().border_color(rgb(if active{CYAN}else{BORDER}))
+            .bg(rgb(if active{ACCENT}else{0x223447})).text_sm().hover(|style|style.bg(rgb(0x345267)))
+            .cursor_pointer().child(label.to_owned()).on_click(cx.listener(move|s,_,_,cx|{action(s,cx);s.record_status();cx.notify();}))
     }
     fn acquisition(&self,cx:&mut Context<Self>)->Div{
         let busy=self.stop.is_some();
-        let mut config=column().id("configuration").overflow_y_scroll().w(px(340.)).flex_shrink_0().p_3().bg(rgb(PANEL))
-            .child(heading("Preparar ensayo"))
-            .child(row().child(self.button("freq","Solo HP",self.mode==Mode::Frequency,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Frequency;s.confirm_real=false;}))
-                .child(self.button("thermal","HP + Novus",self.mode==Mode::Thermal,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Thermal;s.confirm_real=false;})))
-            .child(row().child(self.button("simulation","Simulación",!self.real,cx,|s,_|if s.stop.is_none(){s.real=false;s.confirm_real=false;}))
-                .child(self.button("real","Real experimental",self.real,cx,|s,_|if s.stop.is_none(){s.real=true;s.confirm_real=false;})))
-            .child(heading("Muestra"));
-        for (id,label,shape) in [("circle","Circular",Shape::Circle),("square","Cuadrada",Shape::Square),("rect","Rectangular",Shape::Rectangle),("custom","Área personalizada",Shape::Custom)]{
-            config=config.child(self.button(id,label,self.shape==shape,cx,move|s,_|if s.stop.is_none(){s.shape=shape;s.confirm_real=false;}));
+        let mut geometry=row().gap_1().flex_wrap();
+        for (id,label,shape) in [("circle","○ Circular",Shape::Circle),("square","□ Cuadrada",Shape::Square),("rect","▭ Rectangular",Shape::Rectangle),("custom","Área libre",Shape::Custom)]{
+            geometry=geometry.child(self.button(id,label,self.shape==shape,cx,move|s,_|if s.stop.is_none(){s.shape=shape;s.confirm_real=false;}));
         }
-        config=config.child(self.field("a",match self.shape{Shape::Circle=>"Diámetro (mm)",Shape::Square=>"Lado (mm)",Shape::Rectangle=>"Largo (mm)",Shape::Custom=>"Área efectiva (mm²)"}));
-        if self.shape==Shape::Rectangle{config=config.child(self.field("b","Ancho (mm)"));}
-        config=config.child(self.field("thickness","Espesor (mm)")).child(heading("Barrido de frecuencia"))
-            .child(self.field("fmin","Inicial (Hz)")).child(self.field("fmax","Final (Hz)"))
-            .child(self.field("density","Intervalos por década")).child(self.field("seconds","Estimación segundos/punto"))
-            .child(self.field("voltage","Tensión máxima real / metadato simulado (V)"));
-        config=config.child(heading(if self.mode==Mode::Thermal{"Perfil térmico"}else{"Temperatura de referencia"})).child(self.field("tmin","Temperatura inicial / referencia (°C)"));
+        let dim_label=match self.shape{Shape::Circle=>"Diámetro · mm",Shape::Square=>"Lado · mm",Shape::Rectangle=>"Largo · mm",Shape::Custom=>"Área · mm²"};
+        let mut dims=row().child(self.field("a",dim_label));
+        if self.shape==Shape::Rectangle{dims=dims.child(self.field("b","Ancho · mm"));}
+        dims=dims.child(self.field("thickness","Espesor · mm"));
+        let mode=section("Modo de medición").child(row().gap_1().flex_wrap()
+            .child(self.button("freq","Solo HP",self.mode==Mode::Frequency,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Frequency;s.confirm_real=false;}))
+            .child(self.button("thermal","HP + Novus",self.mode==Mode::Thermal,cx,|s,_|if s.stop.is_none(){s.mode=Mode::Thermal;s.confirm_real=false;})))
+            .child(row().gap_1().flex_wrap().child(self.button("simulation","Simulación",!self.real,cx,|s,_|if s.stop.is_none(){s.real=false;s.confirm_real=false;}))
+            .child(self.button("real","Real",self.real,cx,|s,_|if s.stop.is_none(){s.real=true;s.confirm_real=false;})));
+        let spectral=section("Barrido de frecuencia").child(row().child(self.field("fmin","Inicial · Hz")).child(self.field("fmax","Final · Hz")))
+            .child(row().child(self.field("density","Intervalos/década")).child(self.field("seconds","s/punto estimados")).child(self.field("voltage","Límite V")));
+        let mut config=card().gap_2().child(row().child(heading("Configuración del ensayo")).child(div().flex_1())
+            .child(small(if busy{"Operación activa · ajustes para el próximo ensayo"}else{"Preparación"})))
+            .child(row().items_start().child(mode).child(section("Geometría de la muestra").flex_grow().child(geometry).child(dims)).child(spectral));
+        let mut thermal=section(if self.mode==Mode::Thermal{"Programa térmico · referencia"}else{"Temperatura de referencia"})
+            .child(row().child(self.field("tmin","Inicial · °C")).when(self.mode==Mode::Thermal,|r|r.child(self.field("tmax","Final · °C")).child(self.field("step","Paso · °C"))));
         if self.mode==Mode::Thermal{
-            for (k,label) in [("tmax","Temperatura máxima (°C)"),("step","Intervalo (°C)"),("heat","Calentamiento (°C/min)"),("hold","Meseta (min)"),("cool","Enfriamiento (°C/min)")]{config=config.child(self.field(k,label));}
-            if self.real{config=config.child(small("Rampa de referencia: configurar y operar horno localmente. No se envían órdenes al Novus."));}
+            thermal=thermal.child(row().child(self.field("heat","Calent. · °C/min")).child(self.field("cool","Enfriam. · °C/min")).child(self.field("hold","Meseta · min")));
         }
-        if self.real{config=config.child(self.field("max_minutes","Duración máxima real (min)")).child(self.field("max_sweeps","Máximo de barridos"));}
-        config=config.child(heading("Guardado")).child(self.field("name","Nombre de muestra")).child(self.field("folder","Carpeta de destino"));
-        let estimate=if self.real{match self.settings(cx).and_then(|s|self.real_config(s,cx)){Ok(c)=>{let n=c.validate().unwrap_or_default().len();format!("{n} puntos/barrido · {:.1} min/barrido · hasta {} barridos reales",n as f64*self.number("seconds",cx).unwrap_or(0.).max(0.)/60.,c.max_sweeps)},Err(e)=>e}}else{match self.settings(cx).and_then(|s|s.plan()){
-            Ok(p)=>{let secs=self.number("seconds",cx).unwrap_or(0.).max(0.);format!("{} puntos/barrido · {:.1} min/barrido · {} barridos planificados",p.frequencies.len(),p.frequencies.len() as f64*secs/60.,p.points.len())},
-            Err(e)=>e}};
-        config=config.child(small(estimate));
-        let plot_mode=if self.samples.is_empty(){self.mode}else{self.run_mode};
-        let thermal=plot_mode==Mode::Thermal&&!self.frequency_view;
+        let mut saving=section("Guardado automático · CSV").child(row().child(self.field("name","Nombre de muestra")).child(self.field("folder","Carpeta de destino")));
+        if self.real{saving=saving.child(row().child(self.field("max_minutes","Límite · min")).when(self.mode==Mode::Thermal,|r|r.child(self.field("max_sweeps","Máximo barridos"))));}
+        config=config.child(div().h(px(1.)).bg(rgb(BORDER))).child(row().items_start().child(thermal).child(saving));
+        if self.real&&self.mode==Mode::Thermal{config=config.child(small("Horno externo: configurar las rampas localmente. La aplicación no escribe al Novus."));}
+        let estimate=if self.real{match self.settings(cx).and_then(|s|self.real_config(s,cx)){Ok(c)=>c.validate().map(|f|(f.len(),c.max_sweeps,true)),Err(e)=>Err(e)}}else{self.settings(cx).and_then(|s|s.plan()).map(|p|(p.frequencies.len(),p.points.len(),false))};
+        let estimate_panel=match estimate{
+            Ok((n,sweeps,real_limit))=>{
+                let seconds=self.number("seconds",cx).ok().filter(|s|*s>0.);
+                card().gap_1().child(heading("Estimación del ensayo"))
+                    .child(row().child(metric("Puntos/barrido",n.to_string(),CYAN)).child(metric(if real_limit{"Máx. barridos"}else{"Barridos"},sweeps.to_string(),TEXT)))
+                    .child(small(format!("{} registros {}",n*sweeps,if real_limit{"como máximo"}else{"planificados"})))
+                    .child(small(seconds.map(|s|format!("{:.1} min/barrido · sin esperas térmicas",n as f64*s/60.)).unwrap_or("Indicar segundos/punto válidos".into())))
+            },
+            Err(e)=>card().child(heading("Revisar configuración")).child(div().text_sm().text_color(rgb(0xfbbf24)).child(e))
+        };
+        let plot_mode=if self.samples.is_empty()&&self.run_started.is_none(){self.mode}else{self.run_mode};
+        let thermal_view=plot_mode==Mode::Thermal&&!self.frequency_view;
         let last=self.samples.last();
-        let mut plots=column().flex_1().min_w_0().p_3()
-            .child(row().child(heading(if self.samples.is_empty(){"Gráficos en vivo"}else if self.run_real{"Datos REALES experimentales"}else{"Datos SIMULADOS"}))
-                .child(div().flex_1()).child(small(format!("{} registros",self.samples.len()))))
-            .child(row().child(self.button("view-t","vs Temperatura",thermal,cx,|s,_|s.frequency_view=false))
-                .child(self.button("view-f","vs Frecuencia",!thermal,cx,|s,_|s.frequency_view=true)))
-            .child(row().child(card().flex_1().child(small("Temperatura")).child(heading(last.and_then(|s|s.t).map(|t|format!("{t:.2} °C")).unwrap_or("—".into()))))
-                .child(card().flex_1().child(small("Frecuencia")).child(heading(last.map(|s|format!("{:.1} Hz",s.f)).unwrap_or("—".into())))))
-            .child(chart("Permitividad relativa ε′",&self.samples,thermal,false))
-            .child(chart("Tangente de pérdidas tan δ",&self.samples,thermal,true));
-        if thermal{plots=plots.child(small("Curvas por frecuencia solicitada · temperatura real previa a cada lectura · colores repetidos cada 8 series"));}
-        plots=plots.child(row().child(self.button("start",if busy{"Ocupado"}else{"Iniciar ensayo"},!busy,cx,|s,cx|s.start(false,cx)))
-            .child(self.button("stop","Detener adquisición / búsqueda",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);s.status="Cancelación solicitada; no detiene el horno".into();})));
+        let mut progress=card().flex_1().min_w_0().gap_1().child(small("Adquisición"))
+            .child(heading(match self.run_target{Some(n) if self.run_started.is_some()||!self.samples.is_empty()=>format!("{} / {n} puntos",self.samples.len()),_=>format!("{} puntos",self.samples.len())}));
+        if let Some(n)=self.run_target.filter(|n|*n>0){
+            let percent=(100.*self.samples.len() as f32/n as f32).min(100.);
+            progress=progress.child(div().h(px(5.)).w_full().rounded_md().bg(rgb(BORDER)).child(div().h_full().w(relative(percent/100.)).rounded_md().bg(rgb(CYAN))));
+        }
+        let telemetry=row().child(metric("Temperatura",last.and_then(|s|s.t).map(|t|format!("{t:.2} °C")).unwrap_or("— °C".into()),CYAN))
+            .child(metric("Frecuencia",last.map(|s|format!("{:.4} Hz",s.f)).unwrap_or("— Hz".into()),0x7ec8f8))
+            .child(metric("Permitividad ε′",last.map(|s|format!("{:.5e}",s.epsilon)).unwrap_or("—".into()),CYAN))
+            .child(metric("Pérdidas tan δ",last.map(|s|format!("{:.5e}",s.tan)).unwrap_or("—".into()),0xcda4ef)).child(progress);
+        let mut plots=column().flex_1().min_w_0()
+            .child(row().child(heading(if self.samples.is_empty(){"Gráficos en vivo"}else if self.run_real{"Datos REALES experimentales"}else{"Datos SIMULADOS"})).child(div().flex_1()).child(small(format!("Barrido {}",last.map(|s|s.sweep).unwrap_or(0)))))
+            .child(chart("Permitividad relativa ε′",&self.samples,thermal_view,false).h(px(220.)).flex_shrink_0())
+            .child(chart("Tangente de pérdidas tan δ",&self.samples,thermal_view,true).h(px(220.)).flex_shrink_0());
+        if thermal_view{plots=plots.child(small("Series por frecuencia solicitada · PV previa en datos reales · colores repetidos cada 8 series"));}
+        let mut controls=column().w(px(300.)).flex_shrink_0()
+            .child(card().child(heading("Instrumentos"))
+                .child(row().child(div().text_color(rgb(if self.hp_verified(cx){0x52d6a1}else{MUTED})).child("●")).child(small("HP 4284A")).child(div().flex_1()).child(small(if self.hp_verified(cx){"Verificado"}else{"Sin verificar"})))
+                .child(row().child(div().text_color(rgb(if self.novus_verified(cx){0x52d6a1}else{MUTED})).child("●")).child(small("Novus N1200")).child(div().flex_1()).child(small(if self.mode==Mode::Frequency{"No requerido"}else if self.novus_verified(cx){"Verificado"}else{"Sin verificar"})))
+                .child(self.button("inst-shortcut","Configurar instrumentos",false,cx,|s,_|{s.page=Page::Instruments;s.confirm_real=false;s.confirm_scan=None;})))
+            .child(estimate_panel)
+            .child(card().child(heading("Vista de los gráficos"))
+                .child(row().gap_1().flex_wrap().when(plot_mode==Mode::Thermal,|r|r.child(self.button("view-t","Temperatura",thermal_view,cx,|s,_|s.frequency_view=false)))
+                    .child(self.button("view-f","Frecuencia",!thermal_view,cx,|s,_|s.frequency_view=true))))
+            .child(card().child(heading("Control del ensayo")).child(small(format!("Tiempo real · {}",duration_label(self.run_elapsed.as_secs()))))
+                .child(self.button("start",if busy{"Operación activa"}else{"▶ Iniciar ensayo"},!busy,cx,|s,cx|s.start(false,cx)).w_full())
+                .child(self.button("stop","■ Detener operación",false,cx,|s,_|if let Some(stop)=&s.stop{stop.store(true,Ordering::Relaxed);s.status="Cancelación solicitada; no detiene el horno".into();}).w_full()));
         if self.real&&self.confirm_real&&!busy{
-            plots=plots.child(card().child(heading("Confirmación de seguridad · ensayo real"))
+            controls=controls.child(card().child(heading("Confirmación de seguridad"))
                 .child(small(format!("HP: {} · Novus: {}",self.value("hp",cx),if self.mode==Mode::Thermal{self.serial(cx).map(|c|format!("{} · {} baud · {:?} · 8/{} · ID {}",c.port,c.baud,c.parity,c.stop_bits,c.slave)).unwrap_or("configuración inválida".into())}else{"no utilizado".into()})))
                 .child(small("Verifiqué la conexión de la muestra, Cp-D/BUS/ASCII, excitación y bias DC seguros, sensor y unidad correctos, protección independiente del horno si se utiliza, y buses libres. Detener adquisición NO detiene el horno."))
                 .child(self.button("confirm-real","Confirmo condiciones e inicio REAL",true,cx,|s,cx|s.start(true,cx)))
                 .child(self.button("cancel-real","Cancelar confirmación",false,cx,|s,_|s.confirm_real=false)));
         }
-        div().flex().flex_1().min_h_0().child(config).child(plots)
+        let log=card().gap_1().child(heading("Registro de eventos")).child(column().id("event-log").h(px(76.)).overflow_y_scroll()
+            .children(self.events.iter().rev().take(100).map(|e|small(format!("• {e}")))));
+        div().flex_1().min_h_0().child(column().id("dashboard-scroll").size_full().overflow_y_scroll().p_2().child(config).child(telemetry)
+            .child(row().items_start().child(plots).child(controls)).child(log))
     }
     fn save_instruments(&mut self,cx:&mut Context<Self>){
         if self.stop.is_some(){return;}
@@ -283,7 +324,7 @@ impl Studio{
     }
 }
 impl Render for Studio{
-    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let page=match self.page{
             Page::Acquisition=>self.acquisition(cx),
             Page::Instruments=>self.instruments(cx),
@@ -295,12 +336,26 @@ impl Render for Studio{
         column().id("studio-root").on_action(cx.listener(|_,_:&NextControl,window,_|window.focus_next()))
             .on_action(cx.listener(|_,_:&PreviousControl,window,_|window.focus_prev()))
             .size_full().bg(rgb(BG)).text_color(rgb(TEXT)).gap_0()
-            .child(row().p_3().bg(rgb(PANEL)).child(heading("LCR Studio")).child(div().flex_1())
+            .when(cfg!(windows),|root|root.child(windows_titlebar(window)))
+            .child(row().px_3().py_2().bg(rgb(PANEL)).border_b_1().border_color(rgb(BORDER))
+                .child(div().text_xl().text_color(rgb(CYAN)).child("∿")).child(column().gap_0().child(heading("LCR Studio")).child(small("Medición de propiedades dieléctricas"))).child(div().flex_1())
                 .child(self.button("nav-acq","Adquisición",self.page==Page::Acquisition,cx,|s,_|{s.page=Page::Acquisition;s.confirm_real=false;s.confirm_scan=None;}))
                 .child(self.button("nav-inst","Instrumentos",self.page==Page::Instruments,cx,|s,_|{s.page=Page::Instruments;s.confirm_real=false;s.confirm_scan=None;}))
                 .child(self.button("nav-results","Resultados",self.page==Page::Results,cx,|s,_|{s.page=Page::Results;s.confirm_real=false;s.confirm_scan=None;})))
-            .child(page).child(div().p_2().bg(rgb(PANEL)).text_sm().child(self.status.clone()))
+            .child(page).child(row().p_2().bg(rgb(PANEL)).border_t_1().border_color(rgb(BORDER)).child(div().flex_1().text_sm().child(self.status.clone()))
+                .child(small(if self.real{"REAL experimental"}else{"SIMULACIÓN"})))
     }
+}
+fn windows_titlebar(window:&Window)->Div{
+    let ctrl=|id:&'static str,glyph:&'static str,area:WindowControlArea,close:bool|{
+        div().id(id).w(px(42.)).h_full().flex().justify_center().items_center()
+            .window_control_area(area).hover(move|s|s.bg(rgb(if close{0xb52c37}else{0x34495d}))).child(glyph)
+    };
+    div().flex().items_center().h(px(32.)).flex_shrink_0().bg(rgb(0x162332)).border_b_1().border_color(rgb(BORDER))
+        .child(div().id("titlebar-drag").flex_1().h_full().flex().items_center().px_3().window_control_area(WindowControlArea::Drag).child("LCR Studio"))
+        .child(ctrl("window-min","—",WindowControlArea::Min,false))
+        .child(ctrl("window-max",if window.is_maximized(){"❐"}else{"□"},WindowControlArea::Max,false))
+        .child(ctrl("window-close","×",WindowControlArea::Close,true))
 }
 fn chart(title:&str,data:&[Sample],thermal:bool,loss:bool)->Div{
     let latest=data.last().map(|s|s.sweep).unwrap_or(0);
@@ -313,8 +368,14 @@ fn chart(title:&str,data:&[Sample],thermal:bool,loss:bool)->Div{
     let mut limits=(f64::INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::NEG_INFINITY);
     for points in series.values(){for &(x,y) in points{limits.0=limits.0.min(x);limits.1=limits.1.max(x);limits.2=limits.2.min(y);limits.3=limits.3.max(y);}}
     let valid=limits.0.is_finite();
-    let (xmin,xmax,ymin,ymax)=if valid{limits}else{(0.,1.,0.,1.)};
+    let (xmin,xmax,ymin,ymax)=if valid{
+        let (a,b,c,d)=limits;
+        let dx=if a==b{if thermal{1.}else{0.25}}else{0.};
+        let dy=if c==d{(c.abs()*0.05).max(1e-8)}else{(d-c)*0.06};
+        (a-dx,b+dx,c-dy,d+dy)
+    }else if thermal{(25.,150.,0.,1.)}else{(2.,6.,0.,1.)};
     let labels=if valid{format!("X: {:.3} – {:.3} {}     Y: {:.4e} – {:.4e}",xmin,xmax,if thermal{"°C"}else{"log₁₀(Hz)"},ymin,ymax)}else{"Sin datos · iniciar ensayo".into()};
+    let legend=if thermal&&valid{series.keys().take(8).enumerate().map(|(i,k)|(COLORS[i],format!("{:.4} Hz",f64::from_bits(*k)))).collect::<Vec<_>>()}else{Vec::new()};
     let graph=canvas(|_,_,_|(),move|bounds,_,window,_|{
         let left=bounds.origin.x+px(10.);let top=bounds.origin.y+px(8.);
         let w=if bounds.size.width>px(21.){bounds.size.width-px(20.)}else{px(1.)};let h=if bounds.size.height>px(17.){bounds.size.height-px(16.)}else{px(1.)};
@@ -322,6 +383,11 @@ fn chart(title:&str,data:&[Sample],thermal:bool,loss:bool)->Div{
             let y=top+h*(i as f32/4.);
             let mut path=PathBuilder::stroke(px(1.));path.move_to(point(left,y));path.line_to(point(left+w,y));
             if let Ok(p)=path.build(){window.paint_path(p,rgb(0x364354));}
+        }
+        for i in 0..=5{
+            let x=left+w*(i as f32/5.);
+            let mut path=PathBuilder::stroke(px(1.));path.move_to(point(x,top));path.line_to(point(x,top+h));
+            if let Ok(p)=path.build(){window.paint_path(p,rgb(0x2c4052));}
         }
         for (index,points) in series.values().enumerate(){
             let mut path=PathBuilder::stroke(px(1.6));
@@ -333,8 +399,20 @@ fn chart(title:&str,data:&[Sample],thermal:bool,loss:bool)->Div{
             if points.len()==1{if let Some(p)=last{path.line_to(point(p.x+px(2.),p.y));}}
             if let Ok(p)=path.build(){window.paint_path(p,rgb(COLORS[index%COLORS.len()]));}
         }
-    }).w_full().flex_1().min_h(px(100.));
-    card().flex_1().min_h(px(150.)).child(heading(title.to_owned())).child(small(if thermal{"Temperatura (°C)"}else{"Frecuencia · escala logarítmica"})).child(graph).child(small(labels))
+    }).w_full().flex_1().min_h(px(60.));
+    let mut ticks=row().justify_between();
+    for i in 0..=5{
+        let x=xmin+(xmax-xmin)*i as f64/5.;
+        ticks=ticks.child(small(if thermal{format!("{x:.1}")}else{format!("{:.2e}",10_f64.powf(x))}));
+    }
+    let ylabels=column().h_full().justify_between().flex_shrink_0().w(px(70.)).children((0..=4).map(|i|small(format!("{:.2e}",ymax-(ymax-ymin)*i as f64/4.))));
+    let mut panel=card().flex_1().min_h(px(150.)).gap_1().child(row().child(heading(title.to_owned())).child(div().flex_1()).child(small(if valid{"Datos adquiridos"}else{"Sin datos"})))
+        .child(row().flex_1().min_h_0().items_start().child(ylabels).child(column().flex_1().min_w_0().min_h_0().child(graph).child(ticks)))
+        .child(small(if thermal{"Temperatura (°C)"}else{"Frecuencia (Hz) · escala logarítmica"}));
+    if !legend.is_empty(){panel=panel.child(row().flex_wrap().gap_1().children(legend.into_iter().map(|(c,s)|div().text_sm().text_color(rgb(c)).child(format!("━ {s}")))));}
+    if !valid{panel=panel.child(small("Esperando inicio del ensayo"));}
+    else{panel=panel.child(small(labels));}
+    panel
 }
 pub fn launch()->Result<(),String>{
     let launch_error=Arc::new(std::sync::Mutex::new(None::<String>));
@@ -343,7 +421,8 @@ pub fn launch()->Result<(),String>{
         gpui_component::init(cx);
         cx.bind_keys([KeyBinding::new("tab",NextControl,None),KeyBinding::new("shift-tab",PreviousControl,None)]);
         let bounds=Bounds::centered(None,size(px(1280.),px(850.)),cx);
-        match cx.open_window(WindowOptions{window_bounds:Some(WindowBounds::Windowed(bounds)),..Default::default()},|window,cx|{
+        let titlebar=TitlebarOptions{title:Some("LCR Studio".into()),appears_transparent:cfg!(windows),..Default::default()};
+        match cx.open_window(WindowOptions{titlebar:Some(titlebar),window_bounds:Some(WindowBounds::Windowed(bounds)),window_min_size:Some(size(px(1080.),px(650.))),is_movable:true,is_resizable:true,is_minimizable:true,..Default::default()},|window,cx|{
             window.set_window_title("LCR Studio");
             let view=cx.new(|cx|Studio::new(window,cx));
             cx.new(|cx|Root::new(view,window,cx))
